@@ -131,6 +131,14 @@ const DUE_OPTIONS = [
   { value: 'week', label: '一周后截止' },
 ];
 
+/** The host's date picker has no label slot, so pair it with a caption. */
+function labeled(label, control) {
+  return ui.column({ gap: 0.2 }, [
+    ui.text(label, { variant: 'caption', color: 'muted' }),
+    control,
+  ]);
+}
+
 function projectDot(color) {
   return ui.column({ width: 8, height: 8, radius: 999, background: color });
 }
@@ -1141,17 +1149,15 @@ function openEditor(taskId, day, presetProjectId) {
             onChange: value => { draft.priority = Number(value) || 0; },
           }),
         ]),
-        ui.row({ gap: 1, align: 'center', wrap: true }, [
-          ui.datePicker({
-            label: t('计划日期', 'Planned for'),
+        ui.row({ gap: 1, align: 'end', wrap: true }, [
+          labeled(t('计划日期', 'Planned for'), ui.datePicker({
             value: draft.day,
             onChange: value => { draft.day = value || dayKey(); },
-          }),
-          ui.datePicker({
-            label: t('截止日期', 'Due'),
+          })),
+          labeled(t('截止日期', 'Due'), ui.datePicker({
             value: draft.due,
             onChange: value => { draft.due = value; },
-          }),
+          })),
           ui.button({
             label: t('清除截止', 'Clear due'),
             size: 'sm',

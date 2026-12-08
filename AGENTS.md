@@ -50,3 +50,11 @@ node --check main.js
 node --test tests/core.test.mjs tests/plugin.test.mjs
 node tools/package.mjs
 ```
+
+需要验证真实 Jaunt 引擎（宿主序列化、MCP 工具、面板 provider）时，按 `tools/host-smoke/README.md`
+把冒烟测试临时复制进 Octopus 的 `tests/Octopus.Plugins.Jaunt.Tests` 跑一次，跑完删除。
+
+## 本机安装位置
+
+已安装副本：`/var/lib/octopus/plugins/mrsealhh.todo/`（修改后需同步 `main.js` / `core.js` / `plugin.json`）。
+插件在「设置 → 插件」里启用后才加载；安装副本与源码目录不会自动同步。
