@@ -1,0 +1,374 @@
+{
+  "schema": 1,
+  "id": "mrsealhh.todo",
+  "name": "Octo Todo",
+  "version": "0.1.0",
+  "description": "A calm, day-first personal to-do board: plan one day at a time, map every task to a project, keep due and created dates visible, and let agents add or complete tasks through MCP tools.",
+  "publisher": "mrsealhh",
+  "license": "MIT",
+  "icon": "lucide:list-todo",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "activation": [
+    "onStartup"
+  ],
+  "permissions": {
+    "workspace": {
+      "access": "write"
+    },
+    "agents": {
+      "context": true
+    },
+    "mcp": {
+      "tools": true
+    }
+  },
+  "contributes": {
+    "views": [
+      {
+        "id": "mrsealhh.todo.board",
+        "title": "Octo Todo",
+        "icon": "lucide:list-todo",
+        "launcher": true,
+        "singleton": "app",
+        "restore": false,
+        "localized": {
+          "zh-CN": {
+            "title": "今日待办"
+          }
+        }
+      }
+    ],
+    "panels": [
+      {
+        "id": "mrsealhh.todo.panel",
+        "title": "Todo",
+        "icon": "lucide:list-todo",
+        "scope": "global",
+        "order": 35,
+        "localized": {
+          "zh-CN": {
+            "title": "待办"
+          }
+        }
+      }
+    ],
+    "sidebarSections": [
+      {
+        "id": "mrsealhh.todo.sidebar",
+        "title": "Today",
+        "icon": "lucide:list-todo",
+        "localized": {
+          "zh-CN": {
+            "title": "今日待办"
+          }
+        }
+      }
+    ],
+    "commands": [
+      {
+        "id": "mrsealhh.todo.openBoard",
+        "title": "Octo Todo: Open Board",
+        "category": "Octo Todo",
+        "localized": {
+          "zh-CN": {
+            "title": "待办：打开今日面板"
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.openPanel",
+        "title": "Octo Todo: Open Right Panel",
+        "category": "Octo Todo",
+        "localized": {
+          "zh-CN": {
+            "title": "待办：打开右侧面板"
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.quickAdd",
+        "title": "Octo Todo: Quick Add",
+        "category": "Octo Todo",
+        "localized": {
+          "zh-CN": {
+            "title": "待办：快速添加"
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.addToToday",
+        "title": "Octo Todo: Add to Today",
+        "category": "Octo Todo",
+        "localized": {
+          "zh-CN": {
+            "title": "待办：添加到今天"
+          }
+        }
+      }
+    ],
+    "statusBar": [
+      {
+        "id": "mrsealhh.todo.status",
+        "title": "Todo",
+        "icon": "lucide:list-todo",
+        "alignment": "right",
+        "order": 35,
+        "localized": {
+          "zh-CN": {
+            "title": "今日待办"
+          }
+        }
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "mrsealhh.todo.openBoard",
+        "mac": "cmd+alt+d",
+        "other": "ctrl+alt+d"
+      },
+      {
+        "command": "mrsealhh.todo.quickAdd",
+        "mac": "cmd+alt+n",
+        "other": "ctrl+alt+n"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "mrsealhh.todo.showCompleted": {
+          "type": "bool",
+          "default": true,
+          "label": "Show the completed section",
+          "localized": {
+            "zh-CN": {
+              "label": "显示「已完成」分组",
+              "description": "关掉后，勾完的待办会立刻从列表里消失（仍保留在数据里）。"
+            }
+          }
+        },
+        "mrsealhh.todo.rollover": {
+          "type": "enum",
+          "options": [
+            "ask",
+            "auto",
+            "off"
+          ],
+          "default": "ask",
+          "label": "Unfinished tasks from earlier days",
+          "description": "ask = show a carry-over banner; auto = move them to today on open; off = leave them on their original day.",
+          "localized": {
+            "zh-CN": {
+              "label": "昨天及更早的未完成待办",
+              "description": "ask=在今日面板顶部提示顺延；auto=打开时自动顺延到今天；off=原样留在原来的日期。"
+            }
+          }
+        }
+      }
+    },
+    "mcpTools": [
+      {
+        "id": "mrsealhh.todo.tools.list",
+        "name": "todo_list",
+        "description": "List personal to-do items planned for a day (default today), optionally filtered by project, keyword or completion. Returns id, title, project, planned day, due date, priority and state.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "day": {
+              "type": "string",
+              "description": "Planned day as YYYY-MM-DD; defaults to today."
+            },
+            "project": {
+              "type": "string",
+              "description": "Project id or name, e.g. 杂活 or work."
+            },
+            "includeDone": {
+              "type": "boolean",
+              "description": "Include completed tasks; default false."
+            },
+            "query": {
+              "type": "string",
+              "description": "Case-insensitive keyword over title and notes."
+            }
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.tools.add",
+        "name": "todo_add",
+        "description": "Add one personal to-do item to the board. Defaults to today and to the configured default project (the 杂活 inbox).",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "One-line task title."
+            },
+            "notes": {
+              "type": "string",
+              "description": "Optional context, links or acceptance criteria."
+            },
+            "project": {
+              "type": "string",
+              "description": "Project id or name; defaults to the inbox project."
+            },
+            "day": {
+              "type": "string",
+              "description": "Planned day as YYYY-MM-DD; defaults to today."
+            },
+            "due": {
+              "type": "string",
+              "description": "Deadline as YYYY-MM-DD, optional."
+            },
+            "priority": {
+              "type": "number",
+              "enum": [
+                0,
+                1,
+                2
+              ],
+              "description": "0 = normal, 1 = important, 2 = urgent."
+            },
+            "focus": {
+              "type": "boolean",
+              "description": "Mark it as one of today's focus items (max 3)."
+            }
+          },
+          "required": [
+            "title"
+          ]
+        }
+      },
+      {
+        "id": "mrsealhh.todo.tools.update",
+        "name": "todo_update",
+        "description": "Update one to-do item: title, notes, project, planned day, due date, priority, focus flag or completion state.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Task id, e.g. t12."
+            },
+            "title": {
+              "type": "string"
+            },
+            "notes": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string",
+              "description": "Project id or name."
+            },
+            "day": {
+              "type": "string",
+              "description": "Planned day as YYYY-MM-DD."
+            },
+            "due": {
+              "type": "string",
+              "description": "Deadline as YYYY-MM-DD; empty string clears it."
+            },
+            "priority": {
+              "type": "number",
+              "enum": [
+                0,
+                1,
+                2
+              ]
+            },
+            "focus": {
+              "type": "boolean"
+            },
+            "done": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      {
+        "id": "mrsealhh.todo.tools.complete",
+        "name": "todo_complete",
+        "description": "Mark one or more to-do items as done.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "One task id."
+            },
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Several task ids."
+            }
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.tools.projects",
+        "name": "todo_projects",
+        "description": "List the todo projects with their id, name, default flag and open task count, so an agent can pick where a new task belongs.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      }
+    ],
+    "contextProviders": [
+      {
+        "id": "mrsealhh.todo.context",
+        "trigger": "todo",
+        "title": "To-do items",
+        "description": "Reference a personal to-do item with @todo keyword",
+        "icon": "lucide:list-todo",
+        "localized": {
+          "zh-CN": {
+            "title": "待办事项",
+            "description": "用 @todo 关键词 引用今天的一条待办"
+          }
+        }
+      }
+    ],
+    "skills": [
+      {
+        "id": "mrsealhh.todo.skill.planner",
+        "name": "todo-planner",
+        "description": "How to plan and close out a personal workday with the Octo Todo board: capture, prioritise three focus items, roll over, and report through MCP tools.",
+        "path": "skills/todo-planner",
+        "localized": {
+          "zh-CN": {
+            "description": "用 Octo Todo 面板规划一天：快速收集、选出三件焦点、顺延未完成、通过 MCP 工具汇报进度。"
+          }
+        }
+      }
+    ]
+  },
+  "localized": {
+    "zh-CN": {
+      "name": "Octo 待办",
+      "description": "每天只计划当天的事：一条条待办映射到项目，带截止与创建时间；勾完即归档，未完成可顺延；Agent 也能通过 MCP 工具读取和更新你的今日计划。"
+    }
+  }
+}

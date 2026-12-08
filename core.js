@@ -1,0 +1,549 @@
+// Octo Todo — the data model, with no host dependencies so it can be unit tested in Node.
+//
+// A task is a "plan item": which day you plan to do it (day), which project it belongs to
+// (projectId), whether it is done, when it is due (due) and when it was created (createdAt).
+// Journaling is deliberately small: one JSON document, saved through ctx.globalState.
+
+export const STORE_VERSION = 1;
+
+const DAY_MS = 86400000;
+export const PROJECT_COLORS = ['accent', 'success', 'warning', 'danger', 'secondary'];
+export const PRIORITIES = [
+  { value: 0, id: 'normal', label: '普通' },
+  { value: 1, id: 'important', label: '重要' },
+  { value: 2, id: 'urgent', label: '紧急' },
+];
+
+// ---------------------------------------------------------------- days
+
+export function pad2(value) {
+  const text = String(value);
+  return text.length >= 2 ? text : `0${text}`;
+}
+
+/** Local calendar day of a Date as `YYYY-MM-DD`. */
+export function dayKey(value = new Date()) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return dayKey(new Date());
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/** Local midnight Date for `YYYY-MM-DD`, or null when the key is malformed. */
+export function parseDay(key) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key ?? ''));
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  return date;
+}
+
+export function isValidDay(key) {
+  return parseDay(key) !== null;
+}
+
+export function addDays(key, count) {
+  const date = parseDay(key) ?? new Date();
+  date.setDate(date.getDate() + count);
+  return dayKey(date);
+}
+
+/** Whole days from `from` to `to`; positive when `to` is later. DST safe. */
+export function dayDiff(from, to) {
+  const a = parseDay(from);
+  const b = parseDay(to);
+  if (!a || !b) return 0;
+  const utcA = Date.UTC(a.getFullYear(), a.getMonth(), a.getDate());
+  const utcB = Date.UTC(b.getFullYear(), b.getMonth(), b.getDate());
+  return Math.round((utcB - utcA) / DAY_MS);
+}
+
+/** Monday-first weekday index: Monday = 0 … Sunday = 6. */
+export function weekdayIndex(key) {
+  const date = parseDay(key);
+  if (!date) return 0;
+  return (date.getDay() + 6) % 7;
+}
+
+export const WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+export const WEEKDAY_SHORT = ['一', '二', '三', '四', '五', '六', '日'];
+
+export function weekStart(key) {
+  return addDays(key, -weekdayIndex(key));
+}
+
+export function weekDays(key) {
+  const start = weekStart(key);
+  return Array.from({ length: 7 }, (_, index) => addDays(start, index));
+}
+
+export function dayNumber(key) {
+  return parseDay(key)?.getDate() ?? 0;
+}
+
+export function formatMonthDay(key) {
+  const date = parseDay(key);
+  return date ? `${date.getMonth() + 1}月${date.getDate()}日` : '';
+}
+
+export function formatMonthDayShort(key) {
+  const date = parseDay(key);
+  return date ? `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}` : '';
+}
+
+export function formatFullDate(key) {
+  return `${formatMonthDay(key)} ${WEEKDAY_LABELS[weekdayIndex(key)]}`;
+}
+
+/** Today / 明天 / 昨天 for near days, weekday for this week, month-day beyond. */
+export function relativeDayLabel(key, today = dayKey()) {
+  const diff = dayDiff(today, key);
+  if (diff === 0) return '今天';
+  if (diff === 1) return '明天';
+  if (diff === -1) return '昨天';
+  if (diff === 2) return '后天';
+  if (diff === -2) return '前天';
+  if (diff > 2 && diff < 7) return WEEKDAY_LABELS[weekdayIndex(key)];
+  return formatMonthDay(key);
+}
+
+export function createdLabel(createdAt, now = Date.now()) {
+  const key = dayKey(new Date(createdAt));
+  const today = dayKey(new Date(now));
+  const diff = dayDiff(key, today);
+  if (diff === 0) return '今天创建';
+  if (diff === 1) return '昨天创建';
+  if (diff > 1 && diff < 7) return `${diff} 天前创建`;
+  return `${formatMonthDayShort(key)} 创建`;
+}
+
+// ---------------------------------------------------------------- due dates
+
+/**
+ * How a task's due date reads today:
+ * none | overdue | today | tomorrow | soon (within a week) | later.
+ */
+export function dueState(task, today = dayKey()) {
+  if (!task?.due || !isValidDay(task.due)) return { kind: 'none', days: 0, label: '', tone: 'muted' };
+  const days = dayDiff(today, task.due);
+  if (days < 0) return { kind: 'overdue', days: -days, label: `逾期 ${-days} 天`, tone: 'warning' };
+  if (days === 0) return { kind: 'today', days: 0, label: '今天截止', tone: 'accent' };
+  if (days === 1) return { kind: 'tomorrow', days, label: '明天截止', tone: 'secondary' };
+  if (days <= 7) return { kind: 'soon', days, label: `${days} 天后截止`, tone: 'muted' };
+  return { kind: 'later', days, label: `${formatMonthDayShort(task.due)} 截止`, tone: 'muted' };
+}
+
+// ---------------------------------------------------------------- store
+
+export function createProject(id, name, color = 'secondary', order = 0) {
+  return { id: String(id), name: String(name), color, order, system: false };
+}
+
+export function createStore() {
+  return {
+    version: STORE_VERSION,
+    seq: 1,
+    projects: [{ id: 'inbox', name: '杂活', color: 'secondary', order: 0, system: true }],
+    tasks: [],
+    settings: {
+      defaultProjectId: 'inbox',
+      showCompleted: true,
+      rollover: 'ask', // ask | auto | off
+      lastOpenedDay: '',
+      dismissedRollover: '',
+    },
+  };
+}
+
+function toText(value, fallback = '') {
+  return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value);
+}
+
+function toNumber(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function toBool(value, fallback = false) {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+/** Reads anything the host had on disk into a valid store (older versions, hand edits). */
+export function normalizeStore(raw) {
+  const store = createStore();
+  if (!raw || typeof raw !== 'object') return store;
+
+  const projects = [];
+  const seen = new Set();
+  const rawProjects = Array.isArray(raw.projects) ? raw.projects : [];
+  for (const item of rawProjects) {
+    if (!item || typeof item !== 'object') continue;
+    let id = toText(item.id).trim();
+    let name = toText(item.name).trim();
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const color = PROJECT_COLORS.includes(item.color) ? item.color : 'secondary';
+    projects.push({
+      id,
+      name,
+      color,
+      order: toNumber(item.order, projects.length),
+      system: toBool(item.system, false) && id === 'inbox',
+    });
+  }
+
+  if (!projects.some(project => project.id === 'inbox')) {
+    projects.unshift({ id: 'inbox', name: '杂活', color: 'secondary', order: -1, system: true });
+  }
+  projects.sort((left, right) => left.order - right.order || left.name.localeCompare(right.name));
+  projects.forEach((project, index) => { project.order = index; });
+  store.projects = projects;
+  const projectIds = new Set(projects.map(project => project.id));
+
+  const settings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+  store.settings = {
+    defaultProjectId: projectIds.has(toText(settings.defaultProjectId)) ? toText(settings.defaultProjectId) : 'inbox',
+    showCompleted: toBool(settings.showCompleted, true),
+    rollover: ['ask', 'auto', 'off'].includes(settings.rollover) ? settings.rollover : 'ask',
+    lastOpenedDay: isValidDay(settings.lastOpenedDay) ? settings.lastOpenedDay : '',
+    dismissedRollover: isValidDay(settings.dismissedRollover) ? settings.dismissedRollover : '',
+  };
+
+  const today = dayKey();
+  const tasks = [];
+  const taskIds = new Set();
+  let maxSeq = toNumber(raw.seq, 1);
+  for (const item of Array.isArray(raw.tasks) ? raw.tasks : []) {
+    if (!item || typeof item !== 'object') continue;
+    const title = toText(item.title).trim();
+    if (!title) continue;
+    let id = toText(item.id).trim();
+    if (!id || taskIds.has(id)) id = `t${maxSeq++}`;
+    const numeric = /^t(\d+)$/.exec(id);
+    if (numeric) maxSeq = Math.max(maxSeq, Number(numeric[1]) + 1);
+    taskIds.add(id);
+    const projectId = projectIds.has(toText(item.projectId)) ? toText(item.projectId) : store.settings.defaultProjectId;
+    const day = isValidDay(item.day) ? item.day : today;
+    const done = toBool(item.done, false);
+    tasks.push({
+      id,
+      title,
+      notes: toText(item.notes),
+      projectId,
+      day,
+      due: isValidDay(item.due) ? item.due : '',
+      priority: [0, 1, 2].includes(toNumber(item.priority, 0)) ? toNumber(item.priority, 0) : 0,
+      focus: toBool(item.focus, false),
+      done,
+      doneAt: done ? toNumber(item.doneAt, 0) : 0,
+      createdAt: toNumber(item.createdAt, Date.now()),
+      carried: Math.max(0, toNumber(item.carried, 0)),
+      order: toNumber(item.order, tasks.length * 1024),
+    });
+  }
+  store.tasks = tasks;
+  store.seq = Math.max(maxSeq, 1);
+  return store;
+}
+
+function nextTaskId(store) {
+  let id = `t${store.seq}`;
+  const used = new Set(store.tasks.map(task => task.id));
+  while (used.has(id)) {
+    store.seq += 1;
+    id = `t${store.seq}`;
+  }
+  store.seq += 1;
+  return id;
+}
+
+export function projectOf(store, projectId) {
+  return store.projects.find(project => project.id === projectId) ?? store.projects[0];
+}
+
+export function tasksOfProject(store, projectId) {
+  return store.tasks.filter(task => task.projectId === projectId);
+}
+
+export function nextProjectColor(store) {
+  const counts = new Map(PROJECT_COLORS.map(color => [color, 0]));
+  for (const project of store.projects) counts.set(project.color, (counts.get(project.color) ?? 0) + 1);
+  return PROJECT_COLORS.reduce((best, color) => (counts.get(color) < counts.get(best) ? color : best), PROJECT_COLORS[0]);
+}
+
+export function addProject(store, name, color) {
+  const clean = toText(name).trim();
+  if (!clean) return null;
+  const project = {
+    id: `p${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`,
+    name: clean,
+    color: PROJECT_COLORS.includes(color) ? color : nextProjectColor(store),
+    order: store.projects.length,
+    system: false,
+  };
+  store.projects.push(project);
+  return project;
+}
+
+export function renameProject(store, projectId, name) {
+  const clean = toText(name).trim();
+  const project = projectOf(store, projectId);
+  if (!project || !clean) return false;
+  project.name = clean;
+  return true;
+}
+
+export function setProjectColor(store, projectId, color) {
+  const project = projectOf(store, projectId);
+  if (!project || !PROJECT_COLORS.includes(color)) return false;
+  project.color = color;
+  return true;
+}
+
+/** Deletes a project, moving its tasks to the default project first. `inbox` cannot be deleted. */
+export function deleteProject(store, projectId) {
+  if (projectId === 'inbox' || !store.projects.some(project => project.id === projectId)) return false;
+  const target = store.settings.defaultProjectId === projectId ? 'inbox' : store.settings.defaultProjectId;
+  for (const task of store.tasks) if (task.projectId === projectId) task.projectId = target;
+  store.projects = store.projects.filter(project => project.id !== projectId);
+  store.projects.forEach((project, index) => { project.order = index; });
+  if (store.settings.defaultProjectId === projectId) store.settings.defaultProjectId = target;
+  return true;
+}
+
+export function setDefaultProject(store, projectId) {
+  if (!store.projects.some(project => project.id === projectId)) return false;
+  store.settings.defaultProjectId = projectId;
+  return true;
+}
+
+// ---------------------------------------------------------------- tasks
+
+function nextOrder(store, day) {
+  let max = 0;
+  for (const task of store.tasks) if (task.day === day && task.order > max) max = task.order;
+  return max + 1024;
+}
+
+export function addTask(store, input = {}) {
+  const title = toText(input.title).trim();
+  if (!title) return null;
+  const projectId = store.projects.some(project => project.id === input.projectId)
+    ? input.projectId
+    : store.settings.defaultProjectId;
+  const day = isValidDay(input.day) ? input.day : dayKey();
+  const createdAt = toNumber(input.createdAt, Date.now());
+  const task = {
+    id: nextTaskId(store),
+    title,
+    notes: toText(input.notes),
+    projectId,
+    day,
+    due: isValidDay(input.due) ? input.due : '',
+    priority: [0, 1, 2].includes(toNumber(input.priority, 0)) ? toNumber(input.priority, 0) : 0,
+    focus: toBool(input.focus, false),
+    done: false,
+    doneAt: 0,
+    createdAt,
+    carried: 0,
+    order: nextOrder(store, day),
+  };
+  store.tasks.push(task);
+  return task;
+}
+
+export function taskById(store, taskId) {
+  return store.tasks.find(task => task.id === taskId) ?? null;
+}
+
+export function updateTask(store, taskId, patch = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  if (patch.title !== undefined) {
+    const title = toText(patch.title).trim();
+    if (title) task.title = title;
+  }
+  if (patch.notes !== undefined) task.notes = toText(patch.notes);
+  if (patch.projectId !== undefined && store.projects.some(project => project.id === patch.projectId)) {
+    task.projectId = patch.projectId;
+  }
+  if (patch.day !== undefined && isValidDay(patch.day)) {
+    if (dayDiff(task.day, patch.day) > 0 && !task.done) task.carried += 1;
+    if (patch.day !== task.day) {
+      task.day = patch.day;
+      task.order = nextOrder(store, patch.day);
+    }
+  }
+  if (patch.due !== undefined) task.due = isValidDay(patch.due) ? patch.due : '';
+  if (patch.priority !== undefined && [0, 1, 2].includes(toNumber(patch.priority, 0))) {
+    task.priority = toNumber(patch.priority, 0);
+  }
+  if (patch.focus !== undefined) task.focus = toBool(patch.focus, false);
+  if (patch.done !== undefined) setTaskDone(store, taskId, toBool(patch.done, false));
+  return task;
+}
+
+export function setTaskDone(store, taskId, done, at = Date.now()) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  if (task.done === done) return task;
+  task.done = done;
+  task.doneAt = done ? at : 0;
+  if (!done) task.carried = task.carried; // keep history
+  return task;
+}
+
+export function deleteTask(store, taskId) {
+  const before = store.tasks.length;
+  store.tasks = store.tasks.filter(task => task.id !== taskId);
+  return store.tasks.length !== before;
+}
+
+export function duplicateTask(store, taskId, day) {
+  const source = taskById(store, taskId);
+  if (!source) return null;
+  const copy = addTask(store, {
+    title: source.title,
+    notes: source.notes,
+    projectId: source.projectId,
+    day: isValidDay(day) ? day : source.day,
+    due: source.due,
+    priority: source.priority,
+    focus: false,
+  });
+  return copy;
+}
+
+/** Reorders a task before/after another task of the same day. Renumbers that day when gaps run out. */
+export function reorderTask(store, day, draggedId, targetId, place = 'before') {
+  if (!draggedId || !targetId || draggedId === targetId) return false;
+  const list = store.tasks.filter(task => task.day === day).sort((a, b) => a.order - b.order);
+  const from = list.findIndex(task => task.id === draggedId);
+  const to = list.findIndex(task => task.id === targetId);
+  if (from < 0 || to < 0) return false;
+  const [dragged] = list.splice(from, 1);
+  const targetIndex = list.findIndex(task => task.id === targetId);
+  list.splice(place === 'after' ? targetIndex + 1 : targetIndex, 0, dragged);
+  list.forEach((task, index) => { task.order = (index + 1) * 1024; });
+  return true;
+}
+
+/** Moves every unfinished task from before `toDay` onto `toDay`. Returns how many moved. */
+export function rollover(store, toDay, fromDay = '') {
+  const target = isValidDay(toDay) ? toDay : dayKey();
+  let moved = 0;
+  for (const task of store.tasks) {
+    if (task.done) continue;
+    if (task.day >= target) continue;
+    if (fromDay && task.day < fromDay) continue;
+    task.day = target;
+    task.carried += 1;
+    task.order = nextOrder(store, target);
+    moved += 1;
+  }
+  return moved;
+}
+
+export function rolloverCandidates(store, today = dayKey()) {
+  return store.tasks.filter(task => !task.done && task.day < today);
+}
+
+// ---------------------------------------------------------------- selectors
+
+export function sortTasks(tasks) {
+  return [...tasks].sort((left, right) => {
+    if (left.done !== right.done) return left.done ? 1 : -1;
+    if (left.done && right.done) return right.doneAt - left.doneAt;
+    const leftDue = left.due || '9999-99-99';
+    const rightDue = right.due || '9999-99-99';
+    if (leftDue !== rightDue) return leftDue < rightDue ? -1 : 1;
+    if (left.focus !== right.focus) return left.focus ? -1 : 1;
+    if (left.priority !== right.priority) return right.priority - left.priority;
+    if (left.order !== right.order) return left.order - right.order;
+    return left.createdAt - right.createdAt;
+  });
+}
+
+export function matchesQuery(task, query) {
+  const needle = toText(query).trim().toLowerCase();
+  if (!needle) return true;
+  return `${task.title}\n${task.notes}`.toLowerCase().includes(needle);
+}
+
+/** Tasks planned for one day. `filter`: open | done | all. */
+export function tasksOn(store, day, options = {}) {
+  const { projectId = 'all', filter = 'open', query = '' } = options;
+  const list = store.tasks.filter(task => task.day === day)
+    .filter(task => (filter === 'all' ? true : filter === 'done' ? task.done : !task.done))
+    .filter(task => projectId === 'all' || task.projectId === projectId)
+    .filter(task => matchesQuery(task, query));
+  return sortTasks(list);
+}
+
+export function dayStats(store, day, options = {}) {
+  const today = options.today ?? dayKey();
+  const tasks = store.tasks.filter(task => task.day === day);
+  const done = tasks.filter(task => task.done).length;
+  const open = tasks.length - done;
+  const overdue = tasks.filter(task => !task.done && dueState(task, today).kind === 'overdue').length;
+  const focus = tasks.filter(task => !task.done && task.focus).length;
+  return { total: tasks.length, done, open, overdue, focus, ratio: tasks.length ? done / tasks.length : 0 };
+}
+
+export function overdueByDue(store, today = dayKey()) {
+  return store.tasks.filter(task => !task.done && dueState(task, today).kind === 'overdue');
+}
+
+export function countByProject(store, day, filter = 'open', query = '') {
+  const counts = Object.create(null);
+  for (const task of tasksOn(store, day, { filter, query })) {
+    counts[task.projectId] = (counts[task.projectId] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** Grouped list for the board: only projects that actually have tasks, in project order. */
+export function groupByProject(store, tasks) {
+  const groups = new Map();
+  for (const task of tasks) {
+    if (!groups.has(task.projectId)) groups.set(task.projectId, []);
+    groups.get(task.projectId).push(task);
+  }
+  return store.projects
+    .filter(project => groups.has(project.id))
+    .map(project => ({
+      project,
+      tasks: groups.get(project.id),
+      open: groups.get(project.id).filter(task => !task.done).length,
+      done: groups.get(project.id).filter(task => task.done).length,
+    }));
+}
+
+/** One-line summary for agents and tooltips. */
+export function summarize(store, day = dayKey()) {
+  const stats = dayStats(store, day);
+  const overdue = overdueByDue(store, day).length;
+  return `${formatFullDate(day)}：${stats.open} 项待办，${stats.done} 项已完成${overdue ? `，${overdue} 项已逾期` : ''}`;
+}
+
+export function toAgentJson(task, store, today = dayKey()) {
+  const project = projectOf(store, task.projectId);
+  return {
+    id: task.id,
+    title: task.title,
+    notes: task.notes || undefined,
+    project: project?.name ?? '',
+    projectId: task.projectId,
+    day: task.day,
+    due: task.due || null,
+    dueState: dueState(task, today).kind,
+    priority: PRIORITIES[task.priority]?.id ?? 'normal',
+    focus: !!task.focus,
+    done: !!task.done,
+    createdAt: new Date(task.createdAt).toISOString(),
+    completedAt: task.doneAt ? new Date(task.doneAt).toISOString() : null,
+    carried: task.carried,
+  };
+}

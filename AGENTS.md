@@ -1,0 +1,52 @@
+# Octo Todo — 开发约定
+
+Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的 `ui.*` 树搭建，宿主是 Avalonia + Arc 控件。
+
+## 文件
+
+- `core.js`：纯数据逻辑（日期、排序、顺延、项目、统计、Agent JSON）。**不得 import `octopus`**，必须能在 Node 里裸跑。
+- `main.js`：视图 / 面板 / 侧栏 / 状态栏 / 命令 / MCP 工具 / `@todo` 上下文。
+- `plugin.json`：manifest（权限、配置、贡献点、工具 schema）。
+- `tests/core.test.mjs`：数据逻辑单元测试；`tests/plugin.test.mjs`：用 `tests/mock-octopus.mjs` 在 Node 里跑真实 `main.js`。
+- `tools/package.mjs`：打 `.octoplugin`（纯 Node 实现的 zip）。
+- `docs/design.md`：产品与视觉规范，改 UI 前先读。
+
+## 硬性约束（宿主行为决定的，别踩）
+
+1. **列表主体不写死宽度**：宽视口用 880，窄视口必须 `width: 'fill'` + `grow: 1`，否则行尾菜单会被右侧面板遮住。
+2. **所有输入控件的值要靠 `rev` 才能重置**：宿主只在首渲染或 `rev` 变化时套用 `value`。清空输入、清除日期后必须 `rev += 1` 再 `invalidate()`。
+3. **点击区域不要嵌套**：`ui.row` 的 `onClick` 不会阻止冒泡，嵌套可点击行会同时触发。勾选框与「打开编辑」必须放在**兄弟节点**上（当前：勾选是独立小行，标题列单独 `onClick`），不要在外层行和内部行同时挂 `onClick`。
+4. **对话框自己滚动**：`ui.column({ height: 470 })` + `ui.scroll({ direction: 'vertical', grow: 1 })` + 底部固定操作栏；不要让宿主裁掉内容。
+5. **间距单位不是像素**：`gap` / `padding` 的 1 = 4px；`width` / `height` / `radius` 是**像素**。混用是最常见的视觉 bug。
+6. **颜色只用 token**：`accent / success / warning / danger / secondary`、表面 `surfaceMuted`、边框 `subtle/default/strong`。不要写死十六进制，否则暗色主题会瞎。
+7. **数据只落 `ctx.globalState` 的 `todo.data.v1`**：`normalizeStore()` 必须能读旧版本；每次结构变化都要加迁移与测试。
+8. **`saveSoon()` 防抖 350ms**；`commit()` = 保存 + 可选 toast + 全部 surface 失效。不要在循环里直接 `await persist()`。
+
+## 数据语义
+
+- `day` = 计划日（哪天做），`due` = 截止日（最晚何时完），**不可合并**。
+- `carried` 只增不减；顺延动作累加一次，撤销时按快照恢复。
+- `focus` 同时最多 3 条（`MAX_FOCUS`），在 `toggleFocus()` 里守卫，不要只靠 UI。
+- `order` 步长 1024；`reorderTask()` 会整天重排，不要手写中间值。
+- 任务 id 形如 `t12`，是 MCP 工具对外的稳定句柄，不要重排或复用。
+
+## UI 质量流程（改界面时）
+
+1. 先按 480 / 768 / 1200 / 1600 四种宽度自查：无横向溢出、无截断错位、行尾菜单可见。
+2. 状态覆盖：空列表、只有已完成、100+ 条、超长标题、逾期、顺延 3 次、无项目/多项目、搜索无结果。
+3. 改完跑 `node --check main.js && node --test tests/*.test.mjs`，再 `node tools/package.mjs`，版本号 +1。
+4. 间距只允许 0.15 / 0.25 / 0.35 / 0.5 / 0.6 / 0.75 / 1 / 1.2 / 1.5 / 2 / 2.5 / 3 这些既有档位。
+
+## 发布
+
+- 打包产物：`mrsealhh.todo-<version>.octoplugin`（zip，≤16 MiB）。
+- 市场要求插件 id 的 publisher 与已认领命名空间一致；若 `mrsealhh` 不可用，改成 `<账号>.todo`，并同步 `plugin.json` 里所有 `mrsealhh.todo.*` 与 `main.js` 的 `PLUGIN_ID`。
+- 上传入口：`https://octoterm.si/account?view=plugins`。
+
+## 验证命令
+
+```bash
+node --check main.js
+node --test tests/core.test.mjs tests/plugin.test.mjs
+node tools/package.mjs
+```
