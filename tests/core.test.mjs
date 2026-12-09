@@ -29,6 +29,11 @@ import {
   deleteTasks,
   dueState,
   duplicateTask,
+  elapsedSeconds,
+  pauseAllTimers,
+  pauseTimer,
+  runningTimerCount,
+  startTimer,
   finishRun,
   formatFullDate,
   formatMinutes,
@@ -749,9 +754,9 @@ test('estimates parse and format compactly', () => {
   const a = addTask(store, { title: 'A', day: TODAY, estimate: 60 });
   addTask(store, { title: 'B', day: TODAY, estimate: 30 });
   const stats = dayEstimate(store, TODAY);
-  assert.deepEqual(stats, { planned: 90, done: 0, open: 90 });
+  assert.deepEqual(stats, { planned: 90, done: 0, open: 90, spent: 0 });
   setTaskDone(store, a.id, true);
-  assert.deepEqual(dayEstimate(store, TODAY), { planned: 90, done: 60, open: 30 });
+  assert.deepEqual(dayEstimate(store, TODAY), { planned: 90, done: 60, open: 30, spent: 0 });
   const capacity = capacityState(store, TODAY, 60);
   assert.equal(capacity.over, true);
   assert.equal(capacity.overBy, 30);
@@ -955,4 +960,56 @@ test('reconcileRuns repairs orphaned and idle runs', () => {
   assert.match(orphan.dispatch.error, /重启/);
   assert.equal(idle.dispatch.state, 'review');
   assert.equal(alive.dispatch.state, 'running');
+});
+
+test('tags normalize, dedupe and are searchable', () => {
+  const store = createStore();
+  const task = addTask(store, { title: 'A', day: TODAY, tags: ['#发布', '发布', ' 周报 ', '', 'x'.repeat(30)] });
+  assert.deepEqual(task.tags, ['发布', '周报']);
+  assert.equal(tasksOn(store, TODAY, { query: '周报', today: TODAY }).length, 1);
+  updateTask(store, task.id, { tags: '研发，紧急' });
+  assert.deepEqual(task.tags, ['研发', '紧急']);
+  const restored = normalizeStore(store);
+  assert.deepEqual(restored.tasks[0].tags, ['研发', '紧急']);
+});
+
+test('blocked tasks are skipped by autopilot', () => {
+  const store = createStore();
+  const waiting = addTask(store, { title: '等评审', day: TODAY, blocked: 'review' });
+  const ready = addTask(store, { title: '可执行', day: TODAY });
+  updateTask(store, waiting.id, { blocked: 'blocked' });
+  assert.equal(waiting.blocked, 'blocked');
+  assert.deepEqual(autopilotCandidates(store, TODAY).map(task => task.title), ['可执行']);
+  assert.equal(ready.blocked, '');
+});
+
+test('time tracking accumulates across start and pause and stops on completion', () => {
+  const store = createStore();
+  const task = addTask(store, { title: '计时', day: TODAY, estimate: 60 });
+  startTimer(store, task.id, 1000);
+  assert.equal(task.timerStartedAt, 1000);
+  assert.equal(elapsedSeconds(task, 1000 + 90 * 1000), 90);
+  pauseTimer(store, task.id, 1000 + 90 * 1000);
+  assert.equal(task.spentSeconds, 90);
+  assert.equal(task.timerStartedAt, 0);
+  startTimer(store, task.id, 2000);
+  assert.equal(elapsedSeconds(task, 2000 + 30 * 1000), 120);
+  setTaskDone(store, task.id, true, 2000 + 30 * 1000);
+  assert.equal(task.spentSeconds, 120, 'completion stops the timer');
+  assert.equal(task.timerStartedAt, 0);
+  assert.equal(dayEstimate(store, TODAY).spent, 2);
+  assert.equal(runningTimerCount(store), 0);
+});
+
+test('pauseAllTimers stops every running timer on startup', () => {
+  const store = createStore();
+  const a = addTask(store, { title: 'A', day: TODAY });
+  const b = addTask(store, { title: 'B', day: TODAY });
+  startTimer(store, a.id, Date.now() - 60_000);
+  startTimer(store, b.id, Date.now() - 30_000);
+  assert.equal(runningTimerCount(store), 2);
+  const paused = pauseAllTimers(store);
+  assert.equal(paused, 2);
+  assert.equal(runningTimerCount(store), 0);
+  assert.ok(a.spentSeconds >= 59);
 });

@@ -944,3 +944,50 @@ test('per-agent concurrency keeps autopilot from stacking runs', async () => {
   assert.equal(host.calls.launches.length, 0);
   assert.equal(result.assigned.length, 0);
 });
+
+test('tags, blocked state and tracked time are visible on the board', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore([{ id: 't1', title: '带标签', day: today, projectId: 'inbox', spentSeconds: 600 }], []);
+  ctx.__global.set('todo.data.v1', data);
+  await plugin.activate(ctx);
+
+  const added = payload(await tool('add').execute({
+    title: '等评审的需求',
+    tags: ['发布', '后端'],
+    blocked: 'review',
+  }));
+  assert.equal(added.task.blocked, 'review');
+  assert.deepEqual(added.task.tags, ['发布', '后端']);
+
+  const board = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(board.some(text => String(text).includes('#发布')), board.join('|'));
+  assert.ok(board.includes('等评审'), board.join('|'));
+  assert.ok(board.includes('10m'), board.join('|'));
+});
+
+test('week view shows seven days, tasks and toggles back', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  await tool('add').execute({ title: '周视图任务' });
+
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  const toggle = findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '周视图');
+  assert.ok(toggle);
+  await toggle.p.onClick();
+
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  const all = texts(tree);
+  assert.ok(all.includes('本周'), all.join('|'));
+  for (const day of ['一', '二', '三', '四', '五', '六', '日']) {
+    assert.ok(all.includes(day), `weekday ${day} is rendered`);
+  }
+  assert.ok(all.includes('周视图任务'));
+
+  const back = findButton(tree, label => label === '日视图');
+  assert.ok(back);
+  await back.p.onClick();
+  assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('今天'));
+});

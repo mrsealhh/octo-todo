@@ -28,6 +28,7 @@ import {
   dayNumber,
   dayStats,
   deleteTasks,
+  elapsedSeconds,
   deleteProject,
   deleteTask,
   dueState,
@@ -35,12 +36,15 @@ import {
   finishRun,
   formatFullDate,
   formatMinutes,
+  formatMonthDay,
   groupByProject,
   isRunning,
   isValidDay,
   normalizeStore,
   parseEstimate,
   parseQuickAdd,
+  pauseAllTimers,
+  pauseTimer,
   planAutopilot,
   reconcileRuns,
   poolLoad,
@@ -60,11 +64,13 @@ import {
   restoreTasks,
   runLabel,
   runningTaskCount,
+  runningTimerCount,
   setDefaultProject,
   setProjectBinding,
   setProjectColor,
   setTaskDone,
   startRun,
+  startTimer,
   submitReport,
   summarize,
   moveTasksToDay,
@@ -183,6 +189,7 @@ const uiState = {
   showDone: true,
   selectMode: false,
   selected: [],
+  viewMode: 'day',
   composer: { text: '', projectId: '', due: '', rev: 0 },
 };
 
@@ -345,15 +352,11 @@ function selectionBar() {
       },
     }),
     ui.button({
-      label: t('明天', 'Tomorrow'),
+      label: t('顺延…', 'Move…'),
       size: 'sm',
       icon: 'lucide:sunrise',
       disabled: count === 0,
-      onClick: () => {
-        const moved = moveTasksToDay(store, [...uiState.selected], addDays(dayKey(), 1));
-        uiState.selected = [];
-        commit({ toast: t(`已顺延 ${moved} 项到明天`, `Moved ${moved} to tomorrow`), kind: 'info' });
-      },
+      onClick: () => void moveTasksDialog([...uiState.selected]),
     }),
     ui.button({
       label: t('分配', 'Assign'),
@@ -404,6 +407,19 @@ function repeatOptions() {
     { value: 'weekly', label: t('每周', 'Every week') },
     { value: 'monthly', label: t('每月', 'Every month') },
   ];
+}
+
+function blockedOptions() {
+  return [
+    { value: '', label: t('正常', 'Ready') },
+    { value: 'waiting', label: t('等待别人', 'Waiting on someone') },
+    { value: 'review', label: t('等评审', 'Waiting for review') },
+    { value: 'blocked', label: t('被阻塞', 'Blocked') },
+  ];
+}
+
+function blockedLabel(value) {
+  return blockedOptions().find(option => option.value === value)?.label ?? '';
 }
 
 function repeatLabel(value) {
@@ -769,6 +785,8 @@ export async function activate(pluginCtx) {
   ctx.subscriptions.push(statusItem);
 
   await reconcileRunsOnStart();
+  if (pauseAllTimers(store)) saveSoon(0);
+  startTimerTicker();
   await maybeRollover();
   store.settings.lastOpenedDay = dayKey();
   saveSoon(0);
@@ -787,9 +805,19 @@ export async function activate(pluginCtx) {
   }
 }
 
+function startTimerTicker() {
+  if (timerTicker) clearInterval(timerTicker);
+  timerTicker = setInterval(() => {
+    if (runningTimerCount(store) > 0) refreshSurfaces();
+  }, 30_000);
+  timerTicker?.unref?.();
+}
+
 export function deactivate() {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = null;
+  if (timerTicker) clearInterval(timerTicker);
+  timerTicker = null;
   if (autopilotTimer) clearInterval(autopilotTimer);
   autopilotTimer = null;
   if (autopilotStart) clearTimeout(autopilotStart);
@@ -929,6 +957,7 @@ function renderLoading() {
 }
 
 function renderBoard(viewCtx) {
+  if (uiState.viewMode === 'week') return renderWeekBoard();
   const width = Number(viewCtx?.size?.width ?? 0);
   const compact = width > 0 && width < 660;
   const wide = width === 0 || width >= 1000;
@@ -996,6 +1025,12 @@ function boardHeader(day, today, stats, compact) {
       }),
       isToday ? null : ui.button({ label: t('回今天', 'Today'), variant: 'ghost', size: 'sm', onClick: () => goToday() }),
       ui.iconButton({
+        icon: 'lucide:calendar-days',
+        size: 'sm',
+        tooltip: t('周视图', 'Week view'),
+        onClick: () => { uiState.viewMode = 'week'; refreshSurfaces(); },
+      }),
+      ui.iconButton({
         icon: 'lucide:check-check',
         size: 'sm',
         tooltip: uiState.selectMode ? t('退出多选', 'Exit selection') : t('多选', 'Select tasks'),
@@ -1009,6 +1044,12 @@ function boardHeader(day, today, stats, compact) {
         size: 'sm',
         tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
         onClick: () => void openAutoAssignDialog(),
+      }),
+      ui.iconButton({
+        icon: 'lucide:calendar-days',
+        size: 'sm',
+        tooltip: t('周视图', 'Week view'),
+        onClick: () => { uiState.viewMode = 'week'; refreshSurfaces(); },
       }),
       ui.iconButton({
         icon: 'lucide:check-check',
@@ -1089,8 +1130,8 @@ function statsRow(stats, compact) {
   const capacityWaiting = queuePlan.capacitySkipped.length;
   const capacityText = capacity.planned
     ? t(
-      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : capacity.capacity ? ` · 剩余 ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))}` : ''}${queue ? ` · 队列 ${queue}${capacityWaiting ? `（容量 ${capacityWaiting}）` : ''}` : ''}`,
-      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : capacity.capacity ? ` · ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))} left` : ''}${queue ? ` · queue ${queue}${capacityWaiting ? ` (capacity ${capacityWaiting})` : ''}` : ''}`,
+      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : capacity.capacity ? ` · 剩余 ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))}` : ''}${capacity.spent ? ` · 实际 ${formatMinutes(capacity.spent)}` : ''}${queue ? ` · 队列 ${queue}${capacityWaiting ? `（容量 ${capacityWaiting}）` : ''}` : ''}`,
+      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : capacity.capacity ? ` · ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))} left` : ''}${capacity.spent ? ` · tracked ${formatMinutes(capacity.spent)}` : ''}${queue ? ` · queue ${queue}${capacityWaiting ? ` (capacity ${capacityWaiting})` : ''}` : ''}`,
     )
     : '';
   return ui.column({ gap: 0.35 }, [
@@ -1374,6 +1415,19 @@ function taskRow(task, options = {}) {
   if (task.estimate) {
     meta.push(ui.text(formatMinutes(task.estimate), { variant: 'caption', color: 'muted' }));
   }
+  if (task.tags?.length) {
+    meta.push(ui.text(task.tags.map(tag => `#${tag}`).join(' '), { variant: 'caption', color: 'muted', truncate: true }));
+  }
+  if (task.blocked) {
+    meta.push(ui.badge(blockedLabel(task.blocked), { color: task.blocked === 'blocked' ? 'danger' : 'warning' }));
+  }
+  const tracked = elapsedSeconds(task);
+  if (tracked > 0 || task.timerStartedAt) {
+    meta.push(ui.row({ gap: 0.2, align: 'center' }, [
+      ui.icon('lucide:timer', { size: 'xs', color: task.timerStartedAt ? 'accent' : 'muted' }),
+      ui.text(formatMinutes(Math.round(tracked / 60)), { variant: 'caption', color: task.timerStartedAt ? 'accent' : 'muted' }),
+    ]));
+  }
   if (task.checklist?.length) {
     const checked = task.checklist.filter(item => item.done).length;
     meta.push(ui.row({ gap: 0.2, align: 'center' }, [
@@ -1531,6 +1585,26 @@ function taskActions(task, done) {
       icon: 'lucide:sunrise',
       onSelect: () => moveTaskTo(task, addDays(today, 1)),
     },
+    {
+      label: t('移到日期…', 'Move to date…'),
+      icon: 'lucide:calendar-days',
+      onSelect: () => void moveTasksDialog([task.id]),
+    },
+    task.timerStartedAt
+      ? { label: t('暂停计时', 'Pause timer'), icon: 'lucide:pause', onSelect: () => { pauseTimer(store, task.id); commit({ toast: t('已暂停计时', 'Timer paused'), kind: 'info' }); } }
+      : { label: t('开始计时', 'Start timer'), icon: 'lucide:play', onSelect: () => { startTimer(store, task.id); commit(); } },
+    {
+      label: t(`状态：${blockedLabel(task.blocked) || t('正常', 'Ready')}`, 'Change state'),
+      icon: 'lucide:circle-dot',
+      children: blockedOptions().map(option => ({
+        label: option.label,
+        icon: option.value === task.blocked ? 'lucide:check' : 'lucide:circle',
+        onSelect: () => {
+          updateTask(store, task.id, { blocked: option.value });
+          commit({ toast: t(`已标记为「${option.label}」`, `Marked as ${option.label}`), kind: 'info' });
+        },
+      })),
+    },
     { label: t('复制一份', 'Duplicate'), icon: 'lucide:copy', onSelect: () => copyTask(task) },
     done ? null : {
       label: t('派发给 Agent…', 'Run with an agent…'),
@@ -1613,6 +1687,146 @@ function emptyBoard(day) {
       actions: uiState.query
         ? [{ label: t('清空搜索', 'Clear search'), onClick: () => { uiState.query = ''; refreshSurfaces(); } }]
         : [{ label: t('添加第一项', 'Add the first task'), onClick: () => openEditor(null, day) }],
+    }),
+  ]);
+}
+
+async function moveTasksDialog(taskIds) {
+  const ids = [...(taskIds ?? [])].filter(Boolean);
+  if (!ids.length) return;
+  const draft = { day: addDays(dayKey(), 1), rev: 0 };
+  void ui.showDialog({
+    title: t('移到日期', 'Move to date'),
+    size: 'sm',
+    render: ({ close, invalidate }) => ui.column({ gap: 0.9, width: 'fill' }, [
+      ui.text(t(`移动 ${ids.length} 项待办`, `Move ${ids.length} task(s)`), { variant: 'heading' }),
+      ui.row({ gap: 0.5, align: 'center', wrap: true }, [
+        ui.button({
+          label: t('明天', 'Tomorrow'),
+          size: 'sm',
+          onClick: () => { draft.day = addDays(dayKey(), 1); draft.rev += 1; invalidate(); },
+        }),
+        ui.button({
+          label: t('下周一', 'Next Monday'),
+          size: 'sm',
+          onClick: () => { draft.day = addDays(weekStart(dayKey()), 7); draft.rev += 1; invalidate(); },
+        }),
+        ui.button({
+          label: t('本周六', 'This Saturday'),
+          size: 'sm',
+          onClick: () => { draft.day = addDays(weekStart(dayKey()), 5); draft.rev += 1; invalidate(); },
+        }),
+      ]),
+      labeled(t('目标日期', 'Target day'), ui.datePicker({
+        value: draft.day,
+        rev: draft.rev,
+        onChange: value => { draft.day = value || dayKey(); },
+      })),
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.row({ grow: 1 }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
+        ui.button({
+          label: t('移动', 'Move'),
+          size: 'sm',
+          variant: 'primary',
+          onClick: () => {
+            const moved = moveTasksToDay(store, ids, draft.day);
+            uiState.selected = [];
+            commit({ toast: t(`已移动 ${moved} 项到 ${draft.day}`, `Moved ${moved} to ${draft.day}`), kind: 'info' });
+            close(true);
+          },
+        }),
+      ]),
+    ]),
+  });
+}
+
+function renderWeekBoard() {
+  const today = dayKey();
+  const anchor = uiState.day || today;
+  const days = weekDays(anchor);
+  return ui.scroll({ direction: 'vertical' }, ui.row({ justify: 'center', align: 'start' }, ui.column({
+    gap: 1.2,
+    padding: [2, 2.5],
+    width: 'fill',
+    grow: 1,
+  }, [
+    ui.row({ gap: 0.5, align: 'center', wrap: true }, [
+      ui.icon('lucide:calendar-days', { size: 'sm', color: 'accent' }),
+      ui.text(t('本周', 'This week'), { variant: 'title' }),
+      ui.text(`${formatMonthDay(days[0])} – ${formatMonthDay(days[6])}`, { variant: 'caption', color: 'secondary', grow: 1 }),
+      ui.iconButton({ icon: 'lucide:chevron-left', size: 'sm', tooltip: t('上一周', 'Previous week'), onClick: () => goDay(addDays(anchor, -7)) }),
+      ui.iconButton({ icon: 'lucide:chevron-right', size: 'sm', tooltip: t('下一周', 'Next week'), onClick: () => goDay(addDays(anchor, 7)) }),
+      ui.button({ label: t('回今天', 'Today'), size: 'sm', variant: 'ghost', onClick: () => goToday() }),
+      ui.button({
+        label: t('日视图', 'Day view'),
+        size: 'sm',
+        icon: 'lucide:list',
+        onClick: () => { uiState.viewMode = 'day'; refreshSurfaces(); },
+      }),
+    ]),
+    ui.row({ gap: 0.5, align: 'start', wrap: false }, days.map(day => weekColumn(day, today))),
+    ui.text(t('拖拽任务到别的日期即可顺延；点日期标题进入当天。', 'Drag a task onto another day to move it; click a day header to open it.'), {
+      variant: 'caption',
+      color: 'muted',
+    }),
+    boardFooter(),
+  ])));
+}
+
+function weekColumn(day, today) {
+  const stats = dayStats(store, day);
+  const list = tasksOn(store, day, { filter: 'open' }).slice(0, 10);
+  return ui.column({
+    key: `week:${day}`,
+    gap: 0.3,
+    grow: 1,
+    padding: [0.5, 0.4],
+    radius: 8,
+    background: day === today ? 'surfaceMuted' : undefined,
+    border: day === today ? 'accent' : undefined,
+    onDrop: draggedId => {
+      if (!draggedId) return;
+      const task = taskById(store, draggedId);
+      if (!task) return;
+      updateTask(store, draggedId, { day });
+      commit({ toast: t(`已移到 ${day}`, `Moved to ${day}`), kind: 'info' });
+    },
+  }, [
+    ui.column({
+      gap: 0.1,
+      align: 'center',
+      onClick: () => { uiState.viewMode = 'day'; goDay(day); },
+    }, [
+      ui.text(WEEKDAY_SHORT[weekdayOf(day)], {
+        variant: 'caption',
+        align: 'center',
+        color: day === today ? 'accent' : 'muted',
+      }),
+      ui.text(String(dayNumber(day)), { variant: day === today ? 'heading' : 'body', align: 'center' }),
+      ui.text(stats.total ? `${stats.open}/${stats.total}` : '—', { variant: 'caption', align: 'center', color: 'muted' }),
+    ]),
+    ...list.map(task => ui.row({
+      key: `week-task:${task.id}`,
+      dragId: task.id,
+      padding: [0.25, 0.3],
+      radius: 4,
+      background: 'surfaceRaised',
+    }, [
+      ui.text(task.title, {
+        variant: 'caption',
+        truncate: true,
+        onClick: () => openEditor(task.id, task.day),
+      }),
+    ])),
+    stats.open > list.length
+      ? ui.text(t(`还有 ${stats.open - list.length} 项`, `${stats.open - list.length} more`), { variant: 'caption', color: 'muted' })
+      : null,
+    ui.iconButton({
+      icon: 'lucide:plus',
+      size: 'sm',
+      tooltip: t('在这天添加', 'Add on this day'),
+      onClick: () => openEditor(null, day),
     }),
   ]);
 }
@@ -1868,6 +2082,8 @@ function openEditor(taskId, day, presetProjectId) {
     execution: existing?.execution ?? defaultExecution(),
     checklist: (existing?.checklist ?? []).map(item => ({ ...item })),
     estimate: existing?.estimate ?? 0,
+    tags: [...(existing?.tags ?? [])],
+    blocked: existing?.blocked ?? '',
     checklistText: '',
     checklistRev: 0,
     rev: 0,
@@ -1894,6 +2110,8 @@ function openEditor(taskId, day, presetProjectId) {
         repeat: draft.repeat,
         execution: draft.execution,
         estimate: draft.estimate,
+        tags: draft.tags,
+        blocked: draft.blocked,
         checklist: draft.checklist.filter(item => item.text.trim()),
       });
       commit({ toast: t('已保存', 'Saved'), kind: 'success' });
@@ -1909,6 +2127,8 @@ function openEditor(taskId, day, presetProjectId) {
         repeat: draft.repeat,
         execution: draft.execution,
         estimate: draft.estimate,
+        tags: draft.tags,
+        blocked: draft.blocked,
         checklist: draft.checklist.filter(item => item.text.trim()),
       });
       if (task) commit({ toast: t(`已添加「${task.title}」`, `Added "${task.title}"`), kind: 'success' });
@@ -1970,6 +2190,31 @@ function openEditor(taskId, day, presetProjectId) {
             onChange: value => { draft.estimate = Number(value) || 0; },
           }),
         ]),
+        ui.row({ gap: 1, align: 'end', wrap: true }, [
+          ui.tagInput({
+            label: t('标签', 'Tags'),
+            placeholder: t('回车添加，最多 8 个', 'Enter to add, up to 8'),
+            value: draft.tags,
+            grow: 1,
+            onChange: value => { draft.tags = Array.isArray(value) ? value.map(String) : []; },
+          }),
+          ui.select({
+            label: t('状态', 'State'),
+            options: blockedOptions(),
+            value: draft.blocked,
+            width: 160,
+            onChange: value => { draft.blocked = value; },
+          }),
+        ]),
+        existing && (existing.spentSeconds || existing.timerStartedAt)
+          ? ui.row({ gap: 0.35, align: 'center' }, [
+            ui.icon('lucide:timer', { size: 'xs', color: existing.timerStartedAt ? 'accent' : 'muted' }),
+            ui.text(t(`已计时 ${formatMinutes(Math.round(elapsedSeconds(existing) / 60))}`, `Tracked ${formatMinutes(Math.round(elapsedSeconds(existing) / 60))}`), {
+              variant: 'caption',
+              color: existing.timerStartedAt ? 'accent' : 'muted',
+            }),
+          ])
+          : null,
         ui.row({ gap: 1, align: 'end', wrap: true }, [
           labeled(t('计划日期', 'Planned for'), ui.datePicker({
             value: draft.day,
@@ -2582,6 +2827,8 @@ function registerTools() {
           ? args.checklist.map(text => ({ text: String(text), done: false }))
           : undefined,
         estimate: args.estimate !== undefined ? parseEstimate(args.estimate) : undefined,
+        tags: Array.isArray(args.tags) ? args.tags : undefined,
+        blocked: args.blocked,
       });
       if (!task) return toolError('Could not add the task.');
       commit();
@@ -2615,6 +2862,8 @@ function registerTools() {
         patch.checklist = args.checklist.map(text => ({ text: String(text), done: false }));
       }
       if (args.estimate !== undefined) patch.estimate = parseEstimate(args.estimate);
+      if (args.tags !== undefined) patch.tags = Array.isArray(args.tags) ? args.tags : String(args.tags);
+      if (args.blocked !== undefined) patch.blocked = String(args.blocked);
       if (args.done !== undefined) patch.done = args.done === true;
       updateTask(store, task.id, patch);
       commit();
@@ -2848,6 +3097,7 @@ const botCache = { list: [], loadedAt: 0 };
 let autopilotTimer = null;
 let autopilotStart = null;
 let coordinatorBot = '';
+let timerTicker = null;
 function readDispatchDefaults() {
   const agentId = config.get(KEY.dispatchAgent);
   if (typeof agentId === 'string' && agentId) dispatchDefaults.agentId = agentId;
@@ -3544,6 +3794,7 @@ function scheduleAutopilotTopUp(delay = 4000) {
     autopilotTopUp = null;
     void runAutopilot({ source: 'auto', silent: true });
   }, delay);
+  autopilotTopUp?.unref?.();
 }
 
 function startAutopilotTimer() {
@@ -3558,7 +3809,9 @@ function startAutopilotTimer() {
     autopilotStart = null;
     void runAutopilot({ source: 'auto' });
   }, 5000);
+  autopilotStart?.unref?.();
   autopilotTimer = setInterval(() => { void runAutopilot({ source: 'auto' }); }, 15 * 60 * 1000);
+  autopilotTimer?.unref?.();
 }
 
 /**

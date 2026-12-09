@@ -23,10 +23,12 @@ export const COLUMNS = [
   { key: 'status', title: '状态', labels: ['status', '状态', '完成状态', 'done', 'done?'] },
   { key: 'repeat', title: '重复', labels: ['repeat', '重复', '周期'] },
   { key: 'execution', title: '执行方式', labels: ['execution', '执行方式', '自动执行', 'automation'] },
+  { key: 'blocked', title: '阻塞状态', labels: ['blocked', '阻塞', '挂起'] },
   { key: 'focus', title: '今日焦点', labels: ['focus', '焦点', '今日焦点', 'pin'] },
   { key: 'notes', title: '备注', labels: ['notes', '备注', '说明', 'note', 'description'] },
   { key: 'checklist', title: '检查项', labels: ['checklist', '检查项', '清单', 'subtasks'] },
   { key: 'estimate', title: '预计分钟', labels: ['estimate', '预计', '预计分钟', '耗时', 'minutes'] },
+  { key: 'tags', title: '标签', labels: ['tags', '标签'] },
   { key: 'created', title: '创建时间', labels: ['created', '创建时间', '创建于', 'created at', 'createdat'] },
   { key: 'carried', title: '顺延次数', labels: ['carried', '顺延', '顺延次数'] },
   { key: 'run', title: '执行状态', labels: ['run', '执行状态', 'dispatch', '自动化'] },
@@ -177,10 +179,12 @@ export function taskToRow(task, projectName) {
     status: task.done ? '已完成' : '待办',
     repeat: { daily: '每天', weekdays: '工作日', weekly: '每周', monthly: '每月' }[task.repeat] ?? '',
     execution: task.execution === 'manual' ? '仅手动' : '自动',
+    blocked: { waiting: '等待别人', review: '等评审', blocked: '被阻塞' }[task.blocked] ?? '',
     focus: task.focus ? '是' : '',
     notes: task.notes ?? '',
     checklist: (task.checklist ?? []).map(item => `${item.done ? '[x]' : '[ ]'} ${item.text}`).join(' | '),
     estimate: task.estimate ? String(task.estimate) : '',
+    tags: (task.tags ?? []).map(tag => `#${tag}`).join(' '),
     created: task.createdAt ? new Date(task.createdAt).toISOString().slice(0, 10) : '',
     carried: task.carried ? String(task.carried) : '',
     run: RUN_LABELS[task.dispatch?.state ?? 'none'] ?? '',
@@ -242,6 +246,7 @@ export function rowsToImport(rows, options = {}) {
       createdAt: row.created ? (parseFlexibleDate(row.created) ? Date.parse(parseFlexibleDate(row.created)) : 0) : 0,
       carried: Number.isFinite(Number(row.carried)) ? Math.max(0, Number(row.carried)) : 0,
       estimate: parseEstimateCell(row.estimate),
+      tags: String(row.tags ?? '').split(/[,，;；\s]+/).map(tag => tag.replace(/^#+/, '').trim()).filter(Boolean),
     });
   });
   return { items, errors };

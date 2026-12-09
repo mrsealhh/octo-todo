@@ -200,3 +200,9 @@ test('the estimate column survives a CSV round-trip', () => {
   const { items } = rowsToImport(rows, { today: '2026-12-09' });
   assert.equal(items[0].estimate, 90);
 });
+
+test('tags survive a CSV round-trip', () => {
+  const csv = toCsv([exportRow({ tags: '#发布 #后端' })]);
+  const { items } = rowsToImport(parseCsv(csv), { today: '2026-12-09' });
+  assert.deepEqual(items[0].tags, ['发布', '后端']);
+});

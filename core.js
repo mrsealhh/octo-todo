@@ -26,6 +26,9 @@ export const REPEAT_MODES = ['daily', 'weekdays', 'weekly', 'monthly'];
 /** Whether autopilot may pick this task up, or only a person may start it. */
 export const EXECUTION_MODES = ['manual', 'auto'];
 
+/** Why a task cannot be started yet; empty means ready. */
+export const BLOCKED_STATES = ['', 'waiting', 'review', 'blocked'];
+
 export function emptyDispatch() {
   return {
     state: 'none',
@@ -361,6 +364,10 @@ export function normalizeStore(raw) {
       execution: item.execution === 'manual' ? 'manual' : 'auto',
       checklist: normalizeChecklist(item.checklist),
       estimate: clampEstimate(item.estimate),
+      tags: normalizeTags(item.tags),
+      blocked: BLOCKED_STATES.includes(item.blocked) ? item.blocked : '',
+      spentSeconds: Math.max(0, toNumber(item.spentSeconds, 0)),
+      timerStartedAt: Math.max(0, toNumber(item.timerStartedAt, 0)),
       external: normalizeExternal(item.external),
       spawnedTaskId: toText(item.spawnedTaskId),
       parentTaskId: toText(item.parentTaskId),
@@ -482,6 +489,10 @@ export function addTask(store, input = {}) {
     execution: input.execution === 'manual' ? 'manual' : 'auto',
     checklist: normalizeChecklist(input.checklist),
     estimate: clampEstimate(input.estimate),
+    tags: normalizeTags(input.tags),
+    blocked: BLOCKED_STATES.includes(input.blocked) ? input.blocked : '',
+    spentSeconds: 0,
+    timerStartedAt: 0,
     external: normalizeExternal(input.external),
     spawnedTaskId: '',
     parentTaskId: toText(input.parentTaskId),
@@ -527,6 +538,8 @@ export function updateTask(store, taskId, patch = {}) {
   if (patch.execution !== undefined) task.execution = patch.execution === 'manual' ? 'manual' : 'auto';
   if (patch.checklist !== undefined) task.checklist = normalizeChecklist(patch.checklist);
   if (patch.estimate !== undefined) task.estimate = clampEstimate(patch.estimate);
+  if (patch.tags !== undefined) task.tags = normalizeTags(patch.tags);
+  if (patch.blocked !== undefined) task.blocked = BLOCKED_STATES.includes(patch.blocked) ? patch.blocked : '';
   if (patch.external !== undefined) task.external = normalizeExternal(patch.external);
   if (patch.done !== undefined) setTaskDone(store, taskId, toBool(patch.done, false));
   return task;
@@ -536,6 +549,10 @@ export function setTaskDone(store, taskId, done, at = Date.now()) {
   const task = taskById(store, taskId);
   if (!task) return null;
   if (task.done === done) return task;
+  if (done && task.timerStartedAt) {
+    task.spentSeconds = elapsedSeconds(task, at);
+    task.timerStartedAt = 0;
+  }
   task.done = done;
   task.doneAt = done ? at : 0;
   if (done && task.repeat && !task.spawnedTaskId) {
@@ -641,7 +658,7 @@ export function sortTasks(tasks) {
 export function matchesQuery(task, query) {
   const needle = toText(query).trim().toLowerCase();
   if (!needle) return true;
-  return `${task.title}\n${task.notes}`.toLowerCase().includes(needle);
+  return `${task.title}\n${task.notes}\n${(task.tags ?? []).join(' ')}`.toLowerCase().includes(needle);
 }
 
 /** Tasks planned for one day. `filter`: open | done | all. */
@@ -717,6 +734,10 @@ export function toAgentJson(task, store, today = dayKey()) {
     execution: task.execution || 'auto',
     checklist: (task.checklist ?? []).map(item => ({ text: item.text, done: !!item.done })),
     estimateMinutes: task.estimate || 0,
+    tags: [...(task.tags ?? [])],
+    blocked: task.blocked || null,
+    spentMinutes: Math.round(elapsedSeconds(task) / 60),
+    timerRunning: !!task.timerStartedAt,
     done: !!task.done,
     createdAt: new Date(task.createdAt).toISOString(),
     completedAt: task.doneAt ? new Date(task.doneAt).toISOString() : null,
@@ -920,6 +941,7 @@ export function applyImport(store, plan) {
         priority: item.priority,
         focus: item.focus,
         estimate: item.estimate,
+        tags: item.tags,
       });
       setTaskDone(store, existing.id, item.done);
       if (item.carried) existing.carried = item.carried;
@@ -1175,7 +1197,8 @@ export function autopilotCandidates(store, today = dayKey()) {
     && task.dispatch?.state !== 'running'
     && task.dispatch?.state !== 'queued'
     && task.dispatch?.state !== 'accepted'
-    && task.execution !== 'manual');
+    && task.execution !== 'manual'
+    && !task.blocked);
   return tasks.sort((left, right) => {
     if (left.focus !== right.focus) return left.focus ? -1 : 1;
     const dueLeft = left.due || '9999-99-99';
@@ -1403,13 +1426,15 @@ export function formatMinutes(minutes) {
 export function dayEstimate(store, day) {
   let planned = 0;
   let done = 0;
+  let spent = 0;
   for (const task of store.tasks) {
     if (task.day !== day) continue;
     const minutes = Math.max(0, task.estimate || 0);
     planned += minutes;
     if (task.done) done += minutes;
+    spent += elapsedSeconds(task) / 60;
   }
-  return { planned, done, open: Math.max(0, planned - done) };
+  return { planned, done, open: Math.max(0, planned - done), spent: Math.round(spent) };
 }
 
 /** How the planned minutes compare with the configured capacity. */
@@ -1702,4 +1727,57 @@ export function targetAtCapacity(store, target, options = {}) {
   if (Number.isFinite(maxAgent) && maxAgent > 0 && (load.byAgent.get(target.agentId) ?? 0) >= maxAgent) return true;
   if (Number.isFinite(maxProject) && maxProject > 0 && (load.byProject.get(target.projectId) ?? 0) >= maxProject) return true;
   return false;
+}
+
+// ---------------------------------------------------------------- tags, blocking and timers
+
+function normalizeTags(raw) {
+  const list = [];
+  const source = typeof raw === 'string' ? raw.split(/[,，;；\s]+/) : Array.isArray(raw) ? raw : [];
+  for (const entry of source) {
+    const tag = toText(entry).trim().replace(/^#+/, '').trim();
+    if (!tag || tag.length > 24) continue;
+    if (list.some(existing => existing.toLowerCase() === tag.toLowerCase())) continue;
+    list.push(tag);
+    if (list.length >= 8) break;
+  }
+  return list;
+}
+
+/** Seconds tracked on a task, including the running segment. */
+export function elapsedSeconds(task, now = Date.now()) {
+  const base = Math.max(0, Number(task?.spentSeconds) || 0);
+  if (!task?.timerStartedAt) return base;
+  return base + Math.max(0, Math.floor((now - task.timerStartedAt) / 1000));
+}
+
+export function startTimer(store, taskId, at = Date.now()) {
+  const task = taskById(store, taskId);
+  if (!task || task.done || task.timerStartedAt) return task;
+  task.timerStartedAt = at;
+  return task;
+}
+
+export function pauseTimer(store, taskId, at = Date.now()) {
+  const task = taskById(store, taskId);
+  if (!task || !task.timerStartedAt) return task;
+  task.spentSeconds = elapsedSeconds(task, at);
+  task.timerStartedAt = 0;
+  return task;
+}
+
+/** Stops every running timer (used on activation so a restart does not count idle hours). */
+export function pauseAllTimers(store, at = Date.now()) {
+  let paused = 0;
+  for (const task of store.tasks) {
+    if (!task.timerStartedAt) continue;
+    task.spentSeconds = elapsedSeconds(task, at);
+    task.timerStartedAt = 0;
+    paused += 1;
+  }
+  return paused;
+}
+
+export function runningTimerCount(store) {
+  return store.tasks.filter(task => task.timerStartedAt).length;
 }

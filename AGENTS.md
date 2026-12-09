@@ -76,6 +76,16 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 一轮结束（回合完成/失败）、验收、批量完成后调用 `scheduleAutopilotTopUp()`（4 秒防抖），只在 `autopilot.mode==='auto'` 时生效。
 - 池子负载用 `poolLoad()` 展示；不要为此新增运行状态字段。
 
+## 标签、阻塞与计时（v0.10）
+
+- `tags` 最多 8 个、长度 ≤24、去重（不区分大小写）、自动去掉前导 `#`；只用 `normalizeTags`（内部）与 `updateTask`/`addTask`，不要手写清洗。
+- `blocked` ∈ `'' | waiting | review | blocked`；**`autopilotCandidates` 必须过滤非空 blocked**，手动 ▶ 不受限。
+- 计时：`spentSeconds` 是累计值，`timerStartedAt` 是当前段起点；`elapsedSeconds()` 是唯一读法；完成（`setTaskDone`）会停表。
+- 启动时 `pauseAllTimers(store)`：把跨重启的时间收进 `spentSeconds`，避免把睡觉时间算进去。
+- 预览/渲染显示计时用 30 秒 `timerTicker` 触发 `refreshSurfaces`；ticker 要 `unref`（测试/宿主都不应被挂住），deactivate 清理。
+- 周视图只读 + 拖拽：`uiState.viewMode='day'|'week'`；周列 `onDrop` 调 `updateTask(taskId,{day})`，不要另建移动逻辑；点日期标题先设 `viewMode='day'` 再 `goDay`。
+- 跨天对话框（`moveTasksDialog`）统一处理单条与批量；批量操作后被清空的选择集由它负责。
+
 ## 队列可靠性（v0.9）
 
 - 启动时 `reconcileRunsOnStart()`：用 `sessions.list()` 对账；**会话不存在 → failed（中断）**，存在但 `isTurnActive!==true` → review。只跑一次，失败（无权限/接口不可用）静默跳过，不能阻塞 activate。
