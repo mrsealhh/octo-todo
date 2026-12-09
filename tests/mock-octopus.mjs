@@ -14,6 +14,8 @@ export const calls = {
   openedViews: [],
   timers: [],
   launches: [],
+  process: [],
+  shells: [],
   selectedProjects: [],
   sessionPrompts: [],
   cancelledSessions: [],
@@ -31,6 +33,8 @@ export const fixtures = {
   pickSave: null,
   bots: [{ id: 'bot-1', name: 'Octopus', paused: false, current: true }],
   currentProjectId: null,
+  secretCookie: '',
+  tapdJson: null,
   launchId: 'item-1',
   failLaunch: null,
 };
@@ -315,14 +319,36 @@ export const fs = {
   readBytes: async path => new Uint8Array(Buffer.from(await fs.readText(path), 'utf8')),
   writeText: async (path, text) => { files.set(String(path), String(text)); return true; },
   writeBytes: async (path, bytes) => { files.set(String(path), Buffer.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).toString('base64')); return true; },
+  createDirectory: async () => {},
   exists: async path => files.has(String(path)),
   delete: async path => files.delete(String(path)),
 };
 export function seedFile(path, content) { files.set(String(path), content); }
 export function readFile(path) { return files.get(String(path)); }
-export const process = { run: async () => ({ exitCode: 0, stdout: '', stderr: '' }) };
-export const secrets = { get: async () => undefined, set: async () => true, delete: async () => true };
-export const shell = { open: async () => true };
+export const process = {
+  run: async (program, args = []) => {
+    calls.process.push({ program, args });
+    if (fixtures.tapdJson) {
+      const outIndex = args.indexOf('-o');
+      if (outIndex >= 0 && args[outIndex + 1]) {
+        files.set(String(args[outIndex + 1]), JSON.stringify(fixtures.tapdJson));
+      }
+      return { exitCode: 0, stdout: '200', stderr: '' };
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  },
+};
+export const secrets = {
+  get: async key => (key === 'tapd_cookie' ? (fixtures.secretCookie || undefined) : undefined),
+  set: async (key, value) => {
+    if (key === 'tapd_cookie') fixtures.secretCookie = String(value ?? '');
+    return true;
+  },
+  delete: async () => true,
+};
+export const shell = {
+  open: async url => { calls.shells.push(String(url)); return true; },
+};
 export const notifications = { show: async () => true };
 export const permissions = { has: () => true, request: async () => true, onDidChange: () => disposable() };
 export const scheduler = {
@@ -334,14 +360,19 @@ export const scheduler = {
 export function resetCalls() {
   calls.toasts.length = 0;
   calls.launches.length = 0;
+  calls.process.length = 0;
+  calls.shells.length = 0;
   calls.selectedProjects.length = 0;
   calls.sessionPrompts.length = 0;
   calls.cancelledSessions.length = 0;
   calls.turnFinished.length = 0;
   calls.sessionEnded.length = 0;
   calls.dialogTree = null;
+  configValues.clear();
   fixtures.pickFile = null;
   fixtures.pickSave = null;
+  fixtures.secretCookie = '';
+  fixtures.tapdJson = null;
   fixtures.failLaunch = null;
   fixtures.currentProjectId = null;
   fixtures.launchId = 'item-1';

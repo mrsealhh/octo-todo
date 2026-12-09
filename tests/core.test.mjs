@@ -8,6 +8,7 @@ import {
   addPoolTarget,
   addProject,
   addTask,
+  addTemplate,
   applyAssignments,
   applyImport,
   assignTask,
@@ -64,8 +65,11 @@ import {
   setTaskDone,
   sortTasks,
   addView,
+  removeTemplate,
   restoreTasks,
+  setProjectBinding,
   startRun,
+  templateToInput,
   submitReport,
   viewMatches,
   moveTasksToDay,
@@ -826,4 +830,53 @@ test('remainingCapacity and poolLoad reflect the day', () => {
   const load = poolLoad(store);
   assert.equal(load.length, 1);
   assert.equal(load[0].running, 1);
+});
+
+test('todo projects can bind to an Octopus code project', () => {
+  const store = createStore();
+  const work = addProject(store, '工作', 'accent');
+  setProjectBinding(store, work.id, {
+    projectId: 'p1',
+    projectName: 'backend',
+    workspacePath: '/w/backend-wt1',
+  });
+  assert.equal(work.bindingProjectId, 'p1');
+  assert.equal(work.bindingWorkspacePath, '/w/backend-wt1');
+  const restored = normalizeStore(store);
+  assert.equal(restored.projects.find(project => project.id === work.id).bindingProjectName, 'backend');
+  assert.equal(setProjectBinding(store, work.id, {}).bindingProjectId, '');
+  assert.equal(setProjectBinding(store, 'nope', {}), null);
+});
+
+test('templates capture fields and turn into a task input', () => {
+  const store = seeded();
+  const work = projectId(store, '学习');
+  const template = addTemplate(store, {
+    name: '周报',
+    title: '写周报',
+    notes: '汇总本周发布',
+    projectId: work,
+    priority: 1,
+    repeat: 'weekly',
+    execution: 'manual',
+    estimate: 45,
+    checklist: ['列发布', '列风险'],
+  });
+  assert.ok(template.id);
+  assert.equal(store.templates.length, 1);
+  const input = templateToInput(template, { day: TODAY, projectId: work });
+  assert.equal(input.title, '写周报');
+  assert.equal(input.day, TODAY);
+  assert.equal(input.repeat, 'weekly');
+  assert.equal(input.execution, 'manual');
+  assert.equal(input.estimate, 45);
+  assert.deepEqual(input.checklist.map(item => item.text), ['列发布', '列风险']);
+  const task = addTask(store, input);
+  assert.equal(task.repeat, 'weekly');
+  assert.equal(task.checklist.length, 2);
+  assert.equal(removeTemplate(store, template.id), true);
+  assert.equal(store.templates.length, 0);
+  const normalized = normalizeStore({ templates: [{ name: 'x', title: 'y', estimate: 99999 }] });
+  assert.equal(normalized.templates.length, 1);
+  assert.equal(normalized.templates[0].estimate, 1440);
 });

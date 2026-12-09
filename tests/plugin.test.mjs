@@ -19,7 +19,8 @@ async function loadPlugin() {
   const patched = source
     .replace("from 'octopus'", "from '../mock-octopus.mjs'")
     .replace("from './core.js'", "from '../../core.js'")
-    .replace("from './portability.js'", "from '../../portability.js'");
+    .replace("from './portability.js'", "from '../../portability.js'")
+    .replace("from './tapd.js'", "from '../../tapd.js'");
   const file = path.join(tmp, `plugin-${seq}.mjs`);
   await writeFile(file, patched, 'utf8');
   return import(`${pathToFileURL(file).href}?v=${seq}`);
@@ -107,6 +108,7 @@ test('activation registers the board, panel, sidebar, commands, tools and a stat
     'mrsealhh.todo.openBoard',
     'mrsealhh.todo.openPanel',
     'mrsealhh.todo.quickAdd',
+    'mrsealhh.todo.tapdImport',
   ]);
   assert.deepEqual([...host.calls.tools.keys()].sort(), [
     'mrsealhh.todo.tools.add',
@@ -746,4 +748,123 @@ test('autopilot respects the daily capacity and reports what it deferred', async
   assert.equal(result.capacitySkipped.length, 1);
   assert.equal(host.calls.launches.length, 1);
   assert.match(host.calls.launches[0].options.prompt, /大任务/);
+});
+
+test('a bound todo project becomes the default run target', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore([{ id: 't1', title: 'A', day: today, projectId: 'pfoo' }], [poolAgent('p2', 'repo-b')]);
+  data.projects.push({
+    id: 'pfoo',
+    name: '工作',
+    color: 'accent',
+    order: 1,
+    bindingProjectId: 'p2',
+    bindingProjectName: 'repo-b',
+    bindingWorkspacePath: '',
+  });
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.projects = [
+    { id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' },
+    { id: 'p2', name: 'repo-b', path: '/tmp/b', deviceKey: 'local', locationKind: 'local' },
+  ];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p1';
+  await plugin.activate(ctx);
+
+  const result = payload(await tool('dispatch').execute({ id: 't1', agent: 'opencode' }));
+  assert.equal(result.results[0].ok, true);
+  assert.deepEqual(host.calls.selectedProjects, ['p2']);
+  assert.equal(host.calls.launches[0].options.workingDirectory, '/tmp/b');
+});
+
+test('templates can be applied from the dialog', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore([], []);
+  data.templates = [{
+    id: 'm1',
+    name: '周报',
+    title: '写周报',
+    projectId: 'inbox',
+    priority: 1,
+    repeat: 'weekly',
+    execution: 'auto',
+    estimate: 30,
+    checklist: ['列发布', '列风险'],
+  }];
+  ctx.__global.set('todo.data.v1', data);
+  await plugin.activate(ctx);
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  const button = findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '任务模板');
+  assert.ok(button);
+  await button.p.onClick();
+
+  const use = findButton(host.calls.dialogTree, label => label === '使用');
+  assert.ok(use);
+  await use.p.onClick();
+
+  const board = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(board.includes('写周报'));
+  assert.ok(board.includes('45m') || board.includes('30m'), board.join('|'));
+});
+
+test('TAPD stories import into today and do not duplicate on re-import', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await host.config.set('mrsealhh.todo.tapdWorkspaceId', 'ws1');
+  await host.config.set('mrsealhh.todo.tapdMe', '张三');
+  host.fixtures.secretCookie = 'dsc-token=abc; other=1';
+  host.fixtures.tapdJson = {
+    data: {
+      total_count: 1,
+      stories_list: [{
+        Story: {
+          id: '101',
+          short_id: 'S-1',
+          name: '导出需求',
+          status: 'planning',
+          current_owner: '张三',
+          due: '2026-12-20',
+          priority: 'High',
+          created: '2026-12-01 10:00:00',
+        },
+      }],
+    },
+  };
+  await plugin.activate(ctx);
+
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  const button = findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '从 TAPD 导入需求');
+  assert.ok(button);
+  await button.p.onClick();
+  await settle(150);
+
+  let dialog = host.calls.dialogTree;
+  assert.ok(texts(dialog).some(text => text.includes('导出需求')), texts(dialog).join('|'));
+  const importButton = findButton(dialog, label => label === '导入到待办');
+  assert.ok(importButton);
+  await importButton.p.onClick();
+
+  const list = payload(await tool('list').execute({ includeDone: true }));
+  assert.equal(list.count, 1);
+  assert.equal(list.tasks[0].title, '导出需求');
+  assert.equal(list.tasks[0].due, '2026-12-20');
+  assert.equal(list.tasks[0].priority, 'urgent');
+  await settle(420);
+  const saved = ctx.__global.get('todo.data.v1');
+  assert.match(saved.tasks[0].notes, /tapd\.cn\/ws1\/prong\/stories\/view\/101/);
+
+  // Importing again updates instead of duplicating.
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  await findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '从 TAPD 导入需求').p.onClick();
+  await settle(150);
+  dialog = host.calls.dialogTree;
+  await findButton(dialog, label => label === '全选').p.onClick();
+  await findButton(host.calls.dialogTree, label => label === '导入到待办').p.onClick();
+  const after = payload(await tool('list').execute({ includeDone: true }));
+  assert.equal(after.count, 1, 'the same TAPD story is updated, not duplicated');
 });

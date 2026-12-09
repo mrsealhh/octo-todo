@@ -192,3 +192,11 @@ test('utf8 and zip helpers keep content intact', () => {
   assert.equal(utf8Decode(files.get('a/b.txt')), text);
   assert.deepEqual([...files.get('c.bin')], [1, 2, 3]);
 });
+
+test('the estimate column survives a CSV round-trip', () => {
+  const csv = toCsv([exportRow({ estimate: '90' })]);
+  const rows = parseCsv(csv);
+  assert.equal(rows[0]['预计分钟'], '90');
+  const { items } = rowsToImport(rows, { today: '2026-12-09' });
+  assert.equal(items[0].estimate, 90);
+});

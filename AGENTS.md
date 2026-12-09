@@ -76,6 +76,23 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 一轮结束（回合完成/失败）、验收、批量完成后调用 `scheduleAutopilotTopUp()`（4 秒防抖），只在 `autopilot.mode==='auto'` 时生效。
 - 池子负载用 `poolLoad()` 展示；不要为此新增运行状态字段。
 
+## 项目绑定与模板（v0.7）
+
+- 绑定字段在 project 上：`bindingProjectId / bindingProjectName / bindingWorkspacePath`，只用 `setProjectBinding()` 改；`normalizeStore` 会保留。
+- `resolveDispatchConfig()` 的优先级：任务显式 `dispatch.projectId` → 所属待办项目的绑定 → 上次默认 → 当前项目 → 池中第一个；工作区同理跟随绑定。
+- 绑定只在 `openProjectsDialog` 里配置；分组标题的链接按钮只调用 `switchToBoundProject()`，不要复制选择/等待逻辑。
+- 模板存 `store.templates`（`addTemplate / removeTemplate / templateToInput`），最多 50；`templateToInput` 只产 `addTask` 输入，不直接落库。
+- 模板字段与任务字段同名；套用后计划日固定为今天，其余可编辑。
+
+## TAPD 导入（v0.8）
+
+- `tapd.js` 是**纯模块**（不 import `octopus`）：只做 story 列表的解析、状态/优先级映射、URL 与备注；可单测。
+- 请求必须走 `curl -K <config>`（`net.fetch` 会去掉 Cookie）；config 写 `ctx.tmpPath/tapd/`，Cookie 用 `secrets.get('tapd_cookie')`，请求结束删除临时文件。
+- 只读需求列表，**不做回写**；导入按 `external.system==='tapd' && external.id` 去重（`taskByExternal`），存在就更新标题/截止/链接。
+- 导入的任务写 `external`（system/id/url/workspaceId/title），行内外链用 `shell.open`；不要用标题去重。
+- 首次配置弹窗用 `draft.editing`，自动拉取只允许一次（`attempted`），失败不自动重试，避免渲染循环。
+- Cookie/项目 ID/姓名：Cookie 只存钥匙串；项目 ID 与姓名存 config（`tapdWorkspaceId/tapdMe`）。不要在日志或 toast 里输出 Cookie。
+
 ## 导入导出
 
 - 列定义只在 `portability.js` 的 `COLUMNS` 里改；`taskToRow` 与 `headerRow` 自动跟随，测试会校验键顺序。

@@ -228,15 +228,25 @@ export function dueState(task, today = dayKey()) {
 // ---------------------------------------------------------------- store
 
 export function createProject(id, name, color = 'secondary', order = 0) {
-  return { id: String(id), name: String(name), color, order, system: false };
+  return {
+    id: String(id),
+    name: String(name),
+    color,
+    order,
+    system: false,
+    bindingProjectId: '',
+    bindingProjectName: '',
+    bindingWorkspacePath: '',
+  };
 }
 
 export function createStore() {
   return {
     version: STORE_VERSION,
     seq: 1,
-    projects: [{ id: 'inbox', name: '杂活', color: 'secondary', order: 0, system: true }],
+    projects: [{ id: 'inbox', name: '杂活', color: 'secondary', order: 0, system: true, bindingProjectId: '', bindingProjectName: '', bindingWorkspacePath: '' }],
     tasks: [],
+    templates: [],
     settings: {
       defaultProjectId: 'inbox',
       showCompleted: true,
@@ -287,6 +297,9 @@ export function normalizeStore(raw) {
       color,
       order: toNumber(item.order, projects.length),
       system: toBool(item.system, false) && id === 'inbox',
+      bindingProjectId: toText(item.bindingProjectId),
+      bindingProjectName: toText(item.bindingProjectName),
+      bindingWorkspacePath: toText(item.bindingWorkspacePath),
     });
   }
 
@@ -346,6 +359,7 @@ export function normalizeStore(raw) {
       execution: item.execution === 'manual' ? 'manual' : 'auto',
       checklist: normalizeChecklist(item.checklist),
       estimate: clampEstimate(item.estimate),
+      external: normalizeExternal(item.external),
       spawnedTaskId: toText(item.spawnedTaskId),
       parentTaskId: toText(item.parentTaskId),
       done,
@@ -357,6 +371,7 @@ export function normalizeStore(raw) {
     });
   }
   store.tasks = tasks;
+  store.templates = normalizeTemplates(raw.templates);
   store.seq = Math.max(maxSeq, 1);
   return store;
 }
@@ -395,6 +410,9 @@ export function addProject(store, name, color) {
     color: PROJECT_COLORS.includes(color) ? color : nextProjectColor(store),
     order: store.projects.length,
     system: false,
+    bindingProjectId: '',
+    bindingProjectName: '',
+    bindingWorkspacePath: '',
   };
   store.projects.push(project);
   return project;
@@ -461,6 +479,7 @@ export function addTask(store, input = {}) {
     execution: input.execution === 'manual' ? 'manual' : 'auto',
     checklist: normalizeChecklist(input.checklist),
     estimate: clampEstimate(input.estimate),
+    external: normalizeExternal(input.external),
     spawnedTaskId: '',
     parentTaskId: toText(input.parentTaskId),
     done: false,
@@ -505,6 +524,7 @@ export function updateTask(store, taskId, patch = {}) {
   if (patch.execution !== undefined) task.execution = patch.execution === 'manual' ? 'manual' : 'auto';
   if (patch.checklist !== undefined) task.checklist = normalizeChecklist(patch.checklist);
   if (patch.estimate !== undefined) task.estimate = clampEstimate(patch.estimate);
+  if (patch.external !== undefined) task.external = normalizeExternal(patch.external);
   if (patch.done !== undefined) setTaskDone(store, taskId, toBool(patch.done, false));
   return task;
 }
@@ -1163,6 +1183,24 @@ export function poolSummary(store) {
 
 // ---------------------------------------------------------------- recurrence & quick add
 
+function normalizeExternal(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const system = toText(raw.system).trim();
+  const id = toText(raw.id).trim();
+  if (!system || !id) return null;
+  return {
+    system,
+    id,
+    url: toText(raw.url),
+    workspaceId: toText(raw.workspaceId),
+    title: toText(raw.title),
+  };
+}
+
+export function taskByExternal(store, system, id) {
+  return store.tasks.find(task => task.external?.system === system && task.external?.id === String(id)) ?? null;
+}
+
 function normalizeChecklist(raw) {
   const list = [];
   for (const item of Array.isArray(raw) ? raw : []) {
@@ -1513,4 +1551,78 @@ export function poolLoad(store) {
     name: target.name,
     running: load.get(`${target.projectId}|${target.workspacePath ?? ''}`) ?? 0,
   }));
+}
+
+// ---------------------------------------------------------------- code-project bindings & templates
+
+/** Binds a todo project to an Octopus code project (and optionally one of its worktrees). */
+export function setProjectBinding(store, projectId, binding = {}) {
+  const project = store.projects.find(entry => entry.id === projectId);
+  if (!project) return null;
+  project.bindingProjectId = toText(binding.projectId);
+  project.bindingProjectName = toText(binding.projectName);
+  project.bindingWorkspacePath = toText(binding.workspacePath);
+  return project;
+}
+
+function normalizeTemplates(raw) {
+  const templates = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') continue;
+    const title = toText(item.title).trim();
+    const name = toText(item.name).trim() || title;
+    if (!name) continue;
+    let id = toText(item.id).trim();
+    if (!id || seen.has(id)) id = `m${templates.length + 1}${Date.now().toString(36).slice(-3)}`;
+    seen.add(id);
+    templates.push({
+      id,
+      name,
+      title,
+      notes: toText(item.notes),
+      projectId: toText(item.projectId),
+      priority: [0, 1, 2].includes(toNumber(item.priority, 0)) ? toNumber(item.priority, 0) : 0,
+      repeat: REPEAT_MODES.includes(item.repeat) ? item.repeat : '',
+      execution: item.execution === 'manual' ? 'manual' : 'auto',
+      estimate: clampEstimate(item.estimate),
+      checklist: (Array.isArray(item.checklist) ? item.checklist : [])
+        .map(entry => (typeof entry === 'string' ? entry.trim() : toText(entry?.text).trim()))
+        .filter(Boolean)
+        .slice(0, 50),
+      createdAt: toNumber(item.createdAt, Date.now()),
+    });
+    if (templates.length >= 50) break;
+  }
+  return templates;
+}
+
+export function addTemplate(store, input = {}) {
+  const [template] = normalizeTemplates([{ ...input, id: '' }]);
+  if (!template) return null;
+  const copy = { ...template, id: `m${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}` };
+  store.templates = [...(store.templates ?? []), copy].slice(-50);
+  return copy;
+}
+
+export function removeTemplate(store, templateId) {
+  const before = (store.templates ?? []).length;
+  store.templates = (store.templates ?? []).filter(template => template.id !== templateId);
+  return store.templates.length !== before;
+}
+
+/** addTask() input for a template, planned for `day` (defaults to today). */
+export function templateToInput(template, options = {}) {
+  return {
+    title: template.title || template.name,
+    notes: template.notes,
+    projectId: options.projectId || template.projectId || undefined,
+    day: options.day || dayKey(),
+    due: options.due || '',
+    priority: template.priority,
+    repeat: template.repeat,
+    execution: template.execution,
+    estimate: template.estimate,
+    checklist: (template.checklist ?? []).map(text => ({ text, done: false })),
+  };
 }
