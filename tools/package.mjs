@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
-const RUNTIME = ['plugin.json', 'main.js', 'core.js', 'README.md'];
+const RUNTIME = ['plugin.json', 'main.js', 'core.js', 'portability.js', 'README.md'];
 const RUNTIME_DIRS = ['skills'];
 const SKIP = new Set(['.git', 'tests', 'tools', 'docs', 'node_modules', '.DS_Store']);
 

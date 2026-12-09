@@ -9,6 +9,7 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - `plugin.json`：manifest（权限、配置、贡献点、工具 schema）。
 - `tests/core.test.mjs`：数据逻辑单元测试；`tests/plugin.test.mjs`：用 `tests/mock-octopus.mjs` 在 Node 里跑真实 `main.js`。
 - `tools/package.mjs`：打 `.octoplugin`（纯 Node 实现的 zip）。
+- `portability.js`：CSV / Markdown / JSON / XLSX 解析与生成（自带 zip/DEFLATE 解压，**不得 import `octopus`**）。
 - `docs/design.md`：产品与视觉规范，改 UI 前先读。
 
 ## 硬性约束（宿主行为决定的，别踩）
@@ -21,6 +22,26 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 6. **颜色只用 token**：`accent / success / warning / danger / secondary`、表面 `surfaceMuted`、边框 `subtle/default/strong`。不要写死十六进制，否则暗色主题会瞎。
 7. **数据只落 `ctx.globalState` 的 `todo.data.v1`**：`normalizeStore()` 必须能读旧版本；每次结构变化都要加迁移与测试。
 8. **`saveSoon()` 防抖 350ms**；`commit()` = 保存 + 可选 toast + 全部 surface 失效。不要在循环里直接 `await persist()`。
+
+## 执行闭环（v0.2）
+
+- 状态机在 `core.js`：`none → running → review → accepted | rework → running | failed`。**不要**在 `main.js` 里直接改 `task.dispatch.state`，一律走 `startRun / attachRunSession / finishRun / submitReport / acceptRun / rejectRun`。
+- **brief 必须在 `startRun()` 之前构建**：`startRun` 会把上一轮 `feedback` 消费进 history 并清空；顺序反了，打回反馈就不会进入下一轮提示词。
+- `agents.launch` 只在**当前项目**里工作：派发前 `projects.select(projectId)` 并轮询 `projects.current.id`（最多 3s），`workingDirectory` 传项目路径；切换失败要立刻 `finishRun({error})`，不能把任务留在 running。
+- 报告只走 `todo_report` MCP 工具（`submitReport`）；不要试图从 session 事件里取最终消息——`sessions.turnFinished` 的载荷没有正文。
+- 会话事件：`sessions.onDidFinishTurn` 结束本轮（`cancelled` / `error` / `auth-required` 判失败），`sessions.onDidEndSession` 兜底仍在 running 的任务。用 `dispatch.sessionId` 反查任务，`sessionId` 在 launch 返回后才写入。
+- 取消：`sessions.cancel(itemId)` + `finishRun({stopReason:'cancelled'})`；不要把取消当成失败重试。
+- 「通过」默认只验收（状态 accepted），需要完成任务时传 `complete: true`；打回必须带反馈并立刻重新执行。
+- Bot 触发 = MCP `todo_dispatch`（`trigger:'bot'`）；插件**不能**直接给 Bot 聊天发消息，这是宿主边界，不要伪造。
+
+## 导入导出
+
+- 列定义只在 `portability.js` 的 `COLUMNS` 里改；`taskToRow` 与 `headerRow` 自动跟随，测试会校验键顺序。
+- 导出矩阵用 `toMatrix`（按 key），导入用 `rowsToImport`（按表头别名），两者不要混用。
+- `.xlsx` 写出是 stored zip（Excel 能打开），读入支持 deflate，所以必须保留自带的 inflate；不要引入第三方包（插件是单文件 JS 运行时）。
+- 导入必须先 `planImport` 预览、再 `applyImport` 落库；`new:` 前缀是「待创建项目」的临时标记。
+- 匹配顺序：`id` → `标题 + 计划日期 + 项目`；日期解析在 `parseFlexibleDate`，Excel 序列号也支持。
+- 文件访问靠 `ui.pickFile` / `ui.pickSaveLocation` 的选择授权（`picked` 作用域），**不要**为此申请 `fs.external`。
 
 ## 数据语义
 

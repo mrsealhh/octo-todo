@@ -18,7 +18,8 @@ async function loadPlugin() {
   const source = await readFile(path.join(root, 'main.js'), 'utf8');
   const patched = source
     .replace("from 'octopus'", "from '../mock-octopus.mjs'")
-    .replace("from './core.js'", "from '../../core.js'");
+    .replace("from './core.js'", "from '../../core.js'")
+    .replace("from './portability.js'", "from '../../portability.js'");
   const file = path.join(tmp, `plugin-${seq}.mjs`);
   await writeFile(file, patched, 'utf8');
   return import(`${pathToFileURL(file).href}?v=${seq}`);
@@ -102,6 +103,7 @@ test('activation registers the board, panel, sidebar, commands, tools and a stat
   assert.ok(host.calls.views.has('sidebar:mrsealhh.todo.sidebar'));
   assert.deepEqual([...host.calls.commands.keys()].sort(), [
     'mrsealhh.todo.addToToday',
+    'mrsealhh.todo.importExport',
     'mrsealhh.todo.openBoard',
     'mrsealhh.todo.openPanel',
     'mrsealhh.todo.quickAdd',
@@ -109,8 +111,10 @@ test('activation registers the board, panel, sidebar, commands, tools and a stat
   assert.deepEqual([...host.calls.tools.keys()].sort(), [
     'mrsealhh.todo.tools.add',
     'mrsealhh.todo.tools.complete',
+    'mrsealhh.todo.tools.dispatch',
     'mrsealhh.todo.tools.list',
     'mrsealhh.todo.tools.projects',
+    'mrsealhh.todo.tools.report',
     'mrsealhh.todo.tools.update',
   ]);
   assert.ok(host.calls.contextProviders.has('mrsealhh.todo.context'));
@@ -283,4 +287,158 @@ test('the board survives a narrow viewport without fixed widths', async () => {
 
   const wide = renderView(plugin, 'mrsealhh.todo.board', 1600);
   assert.ok(JSON.stringify(wide).includes('"width":880'), 'wide screens use the calm 880 column');
+});
+
+function findButton(tree, match) {
+  let found = null;
+  const walk = node => {
+    if (found || !node || typeof node !== 'object') return;
+    if (node.t === 'Button' && match(String(node.p?.label ?? ''))) { found = node; return; }
+    for (const child of node.c ?? []) walk(child);
+  };
+  walk(tree);
+  return found;
+}
+
+test('dispatching runs an agent, collects the report and accepts it', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [{ id: 'p1', name: 'backend', path: '/tmp/backend', deviceKey: 'local', locationKind: 'local' }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p0';
+  host.fixtures.launchId = 'item-1';
+
+  const added = payload(await tool('add').execute({ title: '修导出' }));
+  const result = payload(await tool('dispatch').execute({ id: added.task.id, project: 'backend' }));
+  assert.equal(result.results[0].ok, true);
+  assert.equal(host.calls.launches.length, 1);
+  assert.equal(host.calls.launches[0].agentId, 'opencode');
+  assert.deepEqual(host.calls.selectedProjects, ['p1']);
+  assert.match(host.calls.launches[0].options.prompt, /修导出/);
+  assert.match(host.calls.launches[0].options.prompt, /todo_report/);
+  assert.equal(host.calls.launches[0].options.workingDirectory, '/tmp/backend');
+
+  let all = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(all.includes('执行中'), all.join('|'));
+
+  const reported = payload(await tool('report').execute({
+    id: added.task.id,
+    summary: '修好了导出字段顺序',
+    files: ['src/export.js'],
+    tests: 'npm test 全过',
+  }));
+  assert.equal(reported.state, 'running', 'the report alone does not end the turn');
+
+  host.emitTurnFinished({ itemId: 'item-1', stopReason: 'end_turn', durationSeconds: 12, totalTokens: 345 });
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  all = texts(tree);
+  assert.ok(all.includes('待复核'), all.join('|'));
+  assert.ok(all.some(text => text.includes('OpenCode')));
+
+  const accept = findButton(tree, label => label === '通过');
+  assert.ok(accept, 'a review accepts from the row');
+  await accept.p.onClick();
+
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  assert.ok(texts(tree).includes('已验收'));
+});
+
+test('a failed turn is visible and can be retried', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [{ id: 'p1', name: 'backend', path: '/tmp/backend', key: 'local', locationKind: 'local' }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p1';
+  host.fixtures.launchId = 'item-1';
+
+  const added = payload(await tool('add').execute({ title: '跑构建' }));
+  payload(await tool('dispatch').execute({ id: added.task.id, agent: 'opencode' }));
+  host.emitTurnFinished({ itemId: 'item-1', stopReason: 'error', error: 'quota exceeded' });
+
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  let all = texts(tree);
+  assert.ok(all.includes('执行失败'), all.join('|'));
+  assert.ok(all.some(text => text.includes('quota exceeded')));
+
+  host.fixtures.launchId = 'item-2';
+  const retry = findButton(tree, label => label === '重试');
+  assert.ok(retry);
+  await retry.p.onClick();
+  assert.equal(host.calls.launches.length, 2);
+  all = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(all.includes('执行中'));
+});
+
+test('rejecting a review asks for feedback and reruns with it', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [{ id: 'p1', name: 'backend', path: '/tmp/backend', deviceKey: 'local', locationKind: 'local' }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p1';
+
+  const added = payload(await tool('add').execute({ title: '改文案' }));
+  payload(await tool('dispatch').execute({ id: added.task.id, agent: 'opencode' }));
+  host.fixtures.launchId = 'item-2';
+  host.emitTurnFinished({ itemId: 'item-1', stopReason: 'end_turn' });
+
+  const prompt = host.ui.prompt;
+  host.ui.prompt = async () => '按钮文案应该是「保存」';
+  try {
+    const tree = renderView(plugin, 'mrsealhh.todo.board');
+    const reject = findButton(tree, label => label === '打回');
+    assert.ok(reject);
+    await reject.p.onClick();
+  } finally {
+    host.ui.prompt = prompt;
+  }
+  assert.equal(host.calls.launches.length, 2);
+  assert.match(host.calls.launches[1].options.prompt, /按钮文案应该是「保存」/);
+  assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('执行中'));
+});
+
+test('the data dialog imports CSV rows and exports the current day', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+
+  const csv = '\ufeff标题,项目,计划日期,截止日期,优先级,状态,备注\n导入一条,杂活,2026-12-09,,重要,待办,来自 CSV\n';
+  host.seedFile('/tmp/import.csv', csv);
+  host.fixtures.pickFile = '/tmp/import.csv';
+  host.fixtures.pickSave = '/tmp/export.csv';
+
+  const command = host.calls.commands.get('mrsealhh.todo.importExport');
+  assert.ok(command);
+  await command();
+
+  let dialog = host.calls.dialogTree;
+  const pick = findButton(dialog, label => label.startsWith('选择文件'));
+  assert.ok(pick, 'the import section has a pick button');
+  await pick.p.onClick();
+
+  dialog = host.calls.dialogTree;
+  const confirm = findButton(dialog, label => label.startsWith('确认导入'));
+  assert.ok(confirm, 'a preview offers a confirm button');
+  await confirm.p.onClick();
+
+  const all = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(all.includes('导入一条'), all.join('|'));
+
+  dialog = host.calls.dialogTree;
+  const exportButton = findButton(dialog, label => label.startsWith('导出到文件'));
+  assert.ok(exportButton);
+  await exportButton.p.onClick();
+
+  const now = new Date();
+  const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const saved = host.readFile('/tmp/export.csv');
+  assert.ok(saved, 'the export file was written');
+  assert.ok(saved.includes('导入一条'));
+  assert.ok(saved.includes('标题'));
+
+  const mdDialog = host.calls.dialogTree;
+  assert.ok(mdDialog, 'dialog is still rendered after export');
+  assert.ok(day.length === 10);
 });

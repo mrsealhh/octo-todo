@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
   PRIORITIES,
+  acceptRun,
   addDays,
+  applyImport,
   addProject,
   addTask,
   countByProject,
@@ -21,14 +23,23 @@ import {
   groupByProject,
   normalizeStore,
   overdueByDue,
+  planImport,
   relativeDayLabel,
   reorderTask,
+  rejectRun,
   rollover,
   rolloverCandidates,
   setDefaultProject,
   setProjectColor,
   setTaskDone,
   sortTasks,
+  startRun,
+  submitReport,
+  attachRunSession,
+  finishRun,
+  runLabel,
+  isRunning,
+  isWaitingReview,
   summarize,
   taskById,
   tasksOn,
@@ -271,4 +282,147 @@ test('deleteTask removes exactly one task', () => {
 
 test('PRIORITIES order is normal < important < urgent', () => {
   assert.deepEqual(PRIORITIES.map(item => item.value), [0, 1, 2]);
+});
+
+test('runs go running → review → accepted and keep an audit trail', () => {
+  const store = createStore();
+  const task = addTask(store, { title: '修导出', day: TODAY });
+  const started = startRun(store, task.id, { agentId: 'opencode', agentName: 'OpenCode', projectId: 'p1', projectName: 'backend' });
+  assert.equal(started.state, 'running');
+  assert.equal(started.attempts, 1);
+  assert.ok(started.startedAt > 0);
+  assert.equal(runLabel(task).text, '执行中');
+
+  attachRunSession(store, task.id, 'item-1');
+  assert.equal(task.dispatch.sessionId, 'item-1');
+
+  submitReport(store, task.id, '改了 3 个文件');
+  const finished = finishRun(store, task.id, { stopReason: 'end_turn', durationSeconds: 42, totalTokens: 900 });
+  assert.equal(finished.state, 'review');
+  assert.equal(finished.report, '改了 3 个文件');
+  assert.equal(finished.durationSeconds, 42);
+  assert.equal(runLabel(task).text, '待复核');
+  assert.ok(finished.history.some(entry => entry.state === 'report'));
+
+  acceptRun(store, task.id, { complete: true });
+  assert.equal(task.dispatch.state, 'accepted');
+  assert.equal(task.done, true);
+  assert.equal(runLabel(task).text, '已验收');
+});
+
+test('accepted runs can be rerun and keep the attempt count', () => {
+  const store = createStore();
+  const task = addTask(store, { title: 'A', day: TODAY });
+  startRun(store, task.id, { agentId: 'claude' });
+  attachRunSession(store, task.id, 's1');
+  finishRun(store, task.id, { stopReason: 'end_turn' });
+  acceptRun(store, task.id);
+  const second = startRun(store, task.id, {});
+  assert.equal(second.attempts, 2);
+  assert.equal(second.state, 'running');
+  assert.equal(second.sessionId, '');
+  assert.equal(second.agentId, 'claude', 'previous config is kept');
+});
+
+test('failed turns land in failed and explain why', () => {
+  const store = createStore();
+  const task = addTask(store, { title: 'A', day: TODAY });
+  startRun(store, task.id, { agentId: 'opencode' });
+  finishRun(store, task.id, { stopReason: 'error', error: 'quota exceeded' });
+  assert.equal(task.dispatch.state, 'failed');
+  assert.equal(task.dispatch.error, 'quota exceeded');
+  assert.equal(runLabel(task).text, '执行失败');
+  assert.equal(isRunning(task), false);
+});
+
+test('rejecting keeps the feedback and starts a fresh attempt', () => {
+  const store = createStore();
+  const task = addTask(store, { title: 'A', day: TODAY });
+  startRun(store, task.id, { agentId: 'opencode' });
+  finishRun(store, task.id, { stopReason: 'end_turn' });
+  rejectRun(store, task.id, '字段顺序错了');
+  assert.equal(task.dispatch.state, 'rework');
+  assert.equal(task.dispatch.feedback, '字段顺序错了');
+  assert.equal(isWaitingReview(task), false);
+
+  const again = startRun(store, task.id, {});
+  assert.equal(again.state, 'running');
+  assert.equal(again.feedback, '', 'feedback is consumed by the next run but kept in history');
+  assert.ok(again.history.some(entry => entry.note.includes('字段顺序错了')));
+});
+
+test('submitting a failed report marks the run failed even before the turn ends', () => {
+  const store = createStore();
+  const task = addTask(store, { title: 'A', day: TODAY });
+  startRun(store, task.id, { agentId: 'opencode' });
+  submitReport(store, task.id, '无法访问数据库', 'failed');
+  assert.equal(task.dispatch.state, 'failed');
+  assert.equal(task.dispatch.report, '无法访问数据库');
+});
+
+test('dispatch data survives normalization', () => {
+  const store = normalizeStore({
+    tasks: [{
+      title: 'A',
+      dispatch: {
+        state: 'review',
+        agentId: 'codex',
+        projectId: 'p1',
+        projectName: 'repo',
+        attempts: 2,
+        report: 'ok',
+        history: [{ at: 1, state: 'running', note: '' }, null, { at: 2, state: 'review', note: 'done' }],
+      },
+    }],
+  });
+  const dispatch = store.tasks[0].dispatch;
+  assert.equal(dispatch.state, 'review');
+  assert.equal(dispatch.agentId, 'codex');
+  assert.equal(dispatch.attempts, 2);
+  assert.equal(dispatch.report, 'ok');
+  assert.equal(dispatch.history.length, 2);
+});
+
+test('planImport matches by id, then title + day, and can create projects', () => {
+  const store = createStore();
+  addProject(store, '后端', 'accent');
+  const backend = projectId(store, '后端');
+  const existing = addTask(store, { title: '旧任务', day: TODAY, projectId: backend });
+
+  const plan = planImport(store, [
+    { id: existing.id, title: '旧任务改名', projectName: '后端', day: TODAY, due: TODAY, priority: 2, done: true, focus: true, notes: 'n', carried: 1, createdAt: 0 },
+    { id: '', title: '同名同天', projectName: '后端', day: TODAY, done: false, priority: 1 },
+    { id: '', title: '新项目任务', projectName: '新项目', day: TODAY },
+    { id: '', title: '杂活任务', projectName: '', day: TODAY },
+  ], { autoCreate: true });
+
+  assert.equal(plan.updated, 1);
+  assert.equal(plan.created, 3);
+
+  // second row has no existing match yet, so it creates; re-planning after applying must now update.
+  const result = applyImport(store, plan);
+  assert.equal(result.created, 3);
+  assert.equal(result.updated, 1);
+  assert.equal(store.tasks.length, 4);
+  const renamed = taskById(store, existing.id);
+  assert.equal(renamed.title, '旧任务改名');
+  assert.equal(renamed.done, true);
+  assert.equal(renamed.due, TODAY);
+  assert.equal(renamed.priority, 2);
+  assert.equal(renamed.focus, true);
+  assert.equal(renamed.carried, 1);
+  assert.ok(store.projects.some(project => project.name === '新项目'));
+
+  const again = planImport(store, [{ id: '', title: '同名同天', projectName: '后端', day: TODAY }], { autoCreate: true });
+  assert.equal(again.updated, 1, 'title + day now matches the imported row');
+  assert.equal(again.created, 0);
+});
+
+test('planImport can refuse to create missing projects', () => {
+  const store = createStore();
+  const plan = planImport(store, [{ title: 'X', projectName: '不存在的项目', day: TODAY }], { autoCreate: false });
+  assert.equal(plan.planned[0].projectId, 'inbox');
+  applyImport(store, plan);
+  assert.equal(store.projects.length, 1);
+  assert.equal(store.tasks[0].projectId, 'inbox');
 });

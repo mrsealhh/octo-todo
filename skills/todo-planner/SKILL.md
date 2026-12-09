@@ -18,6 +18,8 @@ done flag. The built-in project **杂活 (id `inbox`)** is the default home for 
 | `todo_update` | Change any field, including `done` |
 | `todo_complete` | Batch-complete with `id` or `ids` |
 | `todo_projects` | Look up project ids/names and the default project before adding |
+| `todo_dispatch` | Start an automated run for a task in a chosen Octopus project (`project`, `agent`, optional `prompt`) |
+| `todo_report` | Submit the run report: `id`, `summary`, optional `files`, `tests`, `risks`, `failed` |
 
 Ids look like `t12` and stay stable. Always reuse the id returned by `todo_add` rather than guessing.
 
@@ -41,6 +43,17 @@ Ids look like `t12` and stay stable. Always reuse the id returned by `todo_add` 
   to the day it belongs to.
 - Team requirements (TAPD, Jira) are not duplicated here in full. Add a small personal item such as
   "回归 #1017830 导出修复" and keep the requirement platform as the source of truth.
+
+## Dispatching work
+
+- Only dispatch when the user asked for it, or when the workflow explicitly says so. Dispatching starts a real
+  agent in a real project.
+- Pick the project by the code the task touches, not by the todo project. `todo_projects` is the todo board;
+  `todo_dispatch({ project })` expects an Octopus code project id or name.
+- When someone hands you a task that came back as "rework", read `feedback` from `todo_list` before dispatching
+  again, and let the existing task carry the history.
+- If you are the agent doing the work: finish by calling `todo_report` with the task id from the brief. A run
+  without a report is still reviewable, but the person has to dig through the session to see what happened.
 
 ## Wrap-up
 

@@ -8,9 +8,12 @@ import * as octopus from 'octopus';
 import {
   PRIORITIES,
   PROJECT_COLORS,
+  acceptRun,
   addDays,
+  applyImport,
   addProject,
   addTask,
+  attachRunSession,
   createdLabel,
   createStore,
   dayKey,
@@ -20,35 +23,59 @@ import {
   deleteTask,
   dueState,
   duplicateTask,
+  finishRun,
   formatFullDate,
   groupByProject,
+  isRunning,
   isValidDay,
   normalizeStore,
+  planImport,
+  rejectRun,
   relativeDayLabel,
   renameProject,
   reorderTask,
   rollover,
   rolloverCandidates,
+  runLabel,
   setDefaultProject,
   setProjectColor,
   setTaskDone,
+  startRun,
+  submitReport,
   summarize,
   taskById,
   tasksOn,
   toAgentJson,
+  updateDispatch,
   updateTask,
   weekdayIndex as weekdayOf,
   WEEKDAY_SHORT,
   weekDays,
 } from './core.js';
+import {
+  FORMATS,
+  parseCsv,
+  parseJsonRows,
+  parseMarkdown,
+  readXlsx,
+  rowsToImport,
+  taskToRow,
+  toCsv,
+  toJson,
+  toMarkdown,
+  toXlsx,
+} from './portability.js';
 
 const {
   agents,
   commands,
   config,
   env,
+  fs,
   mcp,
   panels,
+  projects,
+  sessions,
   sidebar,
   statusBar,
   ui,
@@ -66,6 +93,8 @@ const DATA_KEY = 'todo.data.v1';
 const KEY = {
   showCompleted: `${PLUGIN_ID}.showCompleted`,
   rollover: `${PLUGIN_ID}.rollover`,
+  dispatchAgent: `${PLUGIN_ID}.dispatchAgent`,
+  dispatchProject: `${PLUGIN_ID}.dispatchProject`,
 };
 
 const CMD = {
@@ -73,6 +102,7 @@ const CMD = {
   openPanel: `${PLUGIN_ID}.openPanel`,
   quickAdd: `${PLUGIN_ID}.quickAdd`,
   addToToday: `${PLUGIN_ID}.addToToday`,
+  data: `${PLUGIN_ID}.importExport`,
 };
 
 const ROLLOVER_MODES = ['ask', 'auto', 'off'];
@@ -185,6 +215,7 @@ function readSettings() {
   store.settings.showCompleted = show === undefined ? store.settings.showCompleted !== false : !!show;
   const mode = config.get(KEY.rollover);
   if (ROLLOVER_MODES.includes(mode)) store.settings.rollover = mode;
+  readDispatchDefaults();
 }
 
 // ---------------------------------------------------------------- board data
@@ -215,6 +246,7 @@ export async function activate(pluginCtx) {
   ctx.subscriptions.push(commands.register(CMD.openPanel, () => panels.open(PANEL_ID)));
   ctx.subscriptions.push(commands.register(CMD.quickAdd, () => void quickAddDialog()));
   ctx.subscriptions.push(commands.register(CMD.addToToday, () => openEditor(null, dayKey())));
+  ctx.subscriptions.push(commands.register(CMD.data, () => openDataDialog()));
 
   ctx.subscriptions.push(config.onDidChange(guarded('config change', () => {
     readSettings();
@@ -223,6 +255,10 @@ export async function activate(pluginCtx) {
 
   ctx.subscriptions.push(registerTools());
   ctx.subscriptions.push(registerContextProvider());
+  ctx.subscriptions.push(sessions.onDidFinishTurn(guarded('run finished', handleTurnFinished)));
+  if (typeof sessions.onDidEndSession === 'function') {
+    ctx.subscriptions.push(sessions.onDidEndSession(guarded('run session ended', handleSessionEnded)));
+  }
 
   statusItem = statusBar.create(STATUS_ID);
   statusItem.onClick = () => void openBoard();
@@ -705,6 +741,7 @@ function taskRow(task, options = {}) {
   const today = dayKey();
   const due = dueState(task, today);
   const done = task.done;
+  const run = runLabel(task);
 
   const meta = [];
   if (!options.grouped) {
@@ -723,52 +760,117 @@ function taskRow(task, options = {}) {
   if (task.notes) {
     meta.push(ui.icon('lucide:notebook-pen', { size: 'xs', color: 'muted', tooltip: t('有备注', 'has notes') }));
   }
+  if (run) {
+    meta.push(ui.badge(run.text, { color: run.tone }));
+  }
 
-  return ui.row({
-    key: `task:${task.id}`,
-    gap: 0.6,
-    align: 'center',
-    padding: [0.55, 0.5],
-    radius: 6,
-    dragId: done ? undefined : task.id,
-    onDrop: done ? undefined : draggedId => onTaskDropped(draggedId, task.id),
-  }, [
+  return ui.column({ key: `task:${task.id}`, gap: 0.15 }, [
     ui.row({
-      padding: 0.25,
-      radius: 999,
-      tooltip: done ? t('标记未完成', 'Mark as open') : t('完成', 'Complete'),
-      onClick: () => toggleTask(task.id),
+      gap: 0.6,
+      align: 'center',
+      padding: [0.55, 0.5],
+      radius: 6,
+      dragId: done ? undefined : task.id,
+      onDrop: done ? undefined : draggedId => onTaskDropped(draggedId, task.id),
     }, [
-      ui.icon(done ? 'lucide:check-circle-2' : 'lucide:circle', {
-        size: 'sm',
-        color: done ? 'success' : 'muted',
-      }),
-    ]),
-    ui.column({
-      gap: 0.15,
-      grow: 1,
-      onClick: () => openEditor(task.id, task.day),
-      tooltip: task.notes ? task.notes : '',
-    }, [
-      ui.row({ gap: 0.4, align: 'center' }, [
-        task.focus && !done ? ui.icon('lucide:flag', { size: 'xs', color: 'warning', tooltip: t('今日焦点', 'Focus') }) : null,
-        ui.text(task.title, {
-          variant: 'body',
-          truncate: true,
-          color: done ? 'muted' : 'default',
+      ui.row({
+        padding: 0.25,
+        radius: 999,
+        tooltip: done ? t('标记未完成', 'Mark as open') : t('完成', 'Complete'),
+        onClick: () => toggleTask(task.id),
+      }, [
+        ui.icon(done ? 'lucide:check-circle-2' : 'lucide:circle', {
+          size: 'sm',
+          color: done ? 'success' : 'muted',
         }),
-        task.priority > 0 && !done
-          ? ui.badge(t(task.priority === 2 ? '紧急' : '重要', task.priority === 2 ? 'urgent' : 'important'), {
-            color: task.priority === 2 ? 'danger' : 'warning',
-          })
+      ]),
+      ui.column({
+        gap: 0.15,
+        grow: 1,
+        onClick: () => openEditor(task.id, task.day),
+        tooltip: task.notes ? task.notes : '',
+      }, [
+        ui.row({ gap: 0.4, align: 'center' }, [
+          task.focus && !done ? ui.icon('lucide:flag', { size: 'xs', color: 'warning', tooltip: t('今日焦点', 'Focus') }) : null,
+          ui.text(task.title, {
+            variant: 'body',
+            truncate: true,
+            color: done ? 'muted' : 'default',
+          }),
+          task.priority > 0 && !done
+            ? ui.badge(t(task.priority === 2 ? '紧急' : '重要', task.priority === 2 ? 'urgent' : 'important'), {
+              color: task.priority === 2 ? 'danger' : 'warning',
+            })
+            : null,
+        ]),
+        meta.length
+          ? ui.row({ gap: 0.5, align: 'center', wrap: true }, meta)
           : null,
       ]),
-      meta.length
-        ? ui.row({ gap: 0.5, align: 'center', wrap: true }, meta)
+      !done && isRunnable(task)
+        ? ui.iconButton({
+          icon: 'lucide:play',
+          size: 'sm',
+          tooltip: t('派发执行', 'Run with an agent'),
+          onClick: () => startTask(task.id),
+        })
         : null,
+      taskActions(task, done),
     ]),
-    taskActions(task, done),
+    runRow(task),
   ]);
+}
+
+/** A compact strip under the row: what the automation is doing and the review actions. */
+function runRow(task) {
+  const dispatch = task.dispatch;
+  const label = runLabel(task);
+  if (!label || !dispatch) return null;
+  const actions = [];
+  if (dispatch.state === 'running') {
+    actions.push(ui.button({
+      label: t('取消执行', 'Cancel'),
+      size: 'sm',
+      variant: 'ghost',
+      icon: 'lucide:x',
+      onClick: () => cancelTask(task.id),
+    }));
+  } else if (dispatch.state === 'review') {
+    actions.push(
+      ui.button({ label: t('通过', 'Accept'), size: 'sm', variant: 'primary', icon: 'lucide:check', onClick: () => acceptTask(task.id) }),
+      ui.button({ label: t('打回', 'Send back'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => void openRejectDialog(task.id) }),
+    );
+  } else if (dispatch.state === 'failed' || dispatch.state === 'rework') {
+    actions.push(ui.button({ label: t('重试', 'Retry'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => startTask(task.id) }));
+  }
+  if (dispatch.report) {
+    actions.unshift(ui.button({ label: t('报告', 'Report'), size: 'sm', variant: 'ghost', icon: 'lucide:file-text', onClick: () => openReportDialog(task.id) }));
+  }
+  const detail = dispatch.state === 'failed'
+    ? (dispatch.error || t('执行失败', 'Run failed'))
+    : dispatch.state === 'accepted'
+      ? t(`${dispatch.agentName || 'Agent'} · 已验收`, `${dispatch.agentName || 'Agent'} · accepted`)
+      : t(`${dispatch.agentName || 'Agent'} · 第 ${dispatch.attempts} 次`, `${dispatch.agentName || 'Agent'} · attempt ${dispatch.attempts}`);
+  return ui.row({
+    gap: 0.5,
+    align: 'center',
+    wrap: true,
+    padding: [0.15, 0.5],
+  }, [
+    ui.row({ gap: 0.35, align: 'center', grow: 1 }, [
+      ui.icon(
+        dispatch.state === 'running' ? 'lucide:loader' : dispatch.state === 'review' ? 'lucide:flask-conical' : 'lucide:corner-down-right',
+        { size: 'xs', color: label.tone === 'danger' ? 'danger' : label.tone === 'success' ? 'success' : 'accent' },
+      ),
+      ui.text(detail, { variant: 'caption', color: dispatch.state === 'failed' ? 'danger' : 'secondary', truncate: true }),
+    ]),
+    ...actions,
+  ]);
+}
+
+function isRunnable(task) {
+  const state = task.dispatch?.state ?? 'none';
+  return state === 'none' || state === 'accepted' || state === 'failed' || state === 'rework';
 }
 
 function taskActions(task, done) {
@@ -786,6 +888,28 @@ function taskActions(task, done) {
       onSelect: () => moveTaskTo(task, addDays(today, 1)),
     },
     { label: t('复制一份', 'Duplicate'), icon: 'lucide:copy', onSelect: () => copyTask(task) },
+    done ? null : {
+      label: t('派发给 Agent…', 'Run with an agent…'),
+      icon: 'lucide:play',
+      onSelect: () => void openDispatchDialog(task.id),
+    },
+    done ? null : {
+      label: t('执行设置', 'Run settings'),
+      icon: 'lucide:settings-2',
+      onSelect: () => void openDispatchDialog(task.id, { configureOnly: true }),
+    },
+    task.dispatch?.report
+      ? { label: t('查看执行报告', 'View run report'), icon: 'lucide:file-text', onSelect: () => openReportDialog(task.id) }
+      : null,
+    task.dispatch?.state === 'review'
+      ? { label: t('通过复核', 'Accept run'), icon: 'lucide:check', onSelect: () => acceptTask(task.id) }
+      : null,
+    task.dispatch?.state === 'review'
+      ? { label: t('打回重做', 'Send back'), icon: 'lucide:rotate-ccw', onSelect: () => void openRejectDialog(task.id) }
+      : null,
+    task.dispatch?.state === 'running'
+      ? { label: t('取消执行', 'Cancel run'), icon: 'lucide:x', onSelect: () => cancelTask(task.id) }
+      : null,
     done
       ? { label: t('重新打开', 'Reopen'), icon: 'lucide:rotate-ccw', onSelect: () => toggleTask(task.id) }
       : null,
@@ -838,6 +962,7 @@ function boardFooter() {
       t('每天只计划当天的事，杂活放进「杂活」。', 'Plan only today; keep chores in the Inbox project.'),
       { variant: 'caption', color: 'muted', grow: 1 },
     ),
+    ui.iconButton({ icon: 'lucide:arrow-left-right', size: 'sm', tooltip: t('导入 / 导出', 'Import / export'), onClick: () => openDataDialog() }),
     ui.iconButton({ icon: 'lucide:folder', size: 'sm', tooltip: t('管理项目', 'Manage projects'), onClick: () => openProjectsDialog() }),
     ui.iconButton({ icon: 'lucide:settings-2', size: 'sm', tooltip: t('设置', 'Settings'), onClick: () => openSettingsDialog() }),
   ]);
@@ -1435,6 +1560,15 @@ function resolveProject(value) {
     ?? null;
 }
 
+function findDispatchProject(value) {
+  const needle = String(value ?? '').trim().toLowerCase();
+  if (!needle) return null;
+  return dispatchCache.projects.find(project => project.id.toLowerCase() === needle)
+    ?? dispatchCache.projects.find(project => project.name.toLowerCase() === needle)
+    ?? dispatchCache.projects.find(project => project.name.toLowerCase().includes(needle))
+    ?? null;
+}
+
 function toolText(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
 }
@@ -1527,6 +1661,64 @@ function registerTools() {
     },
   }));
 
+  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.dispatch`, {
+    async execute(args = {}) {
+      const ids = Array.isArray(args.ids) ? args.ids.map(String) : args.id ? [String(args.id)] : [];
+      if (!ids.length) return toolError('Pass `id` or `ids`.');
+      try {
+        await loadDispatchTargets();
+      } catch (error) {
+        return toolError(`Could not list projects/agents: ${error?.message ?? error}`);
+      }
+      const overrides = {};
+      if (args.agent) {
+        const needle = String(args.agent).toLowerCase();
+        const agent = dispatchCache.agents.find(item => item.id.toLowerCase() === needle || item.name.toLowerCase() === needle);
+        if (!agent) return toolError(`No agent matches "${args.agent}".`);
+        overrides.agentId = agent.id;
+        overrides.agentName = agent.name;
+      }
+      if (args.project) {
+        const project = findDispatchProject(args.project);
+        if (!project) return toolError(`No project matches "${args.project}".`);
+        overrides.projectId = project.id;
+        overrides.projectName = project.name;
+        overrides.deviceKey = project.deviceKey;
+      }
+      if (args.model) overrides.model = String(args.model);
+      if (args.prompt) overrides.prompt = String(args.prompt);
+      const results = [];
+      for (const id of ids) {
+        const result = await startTask(id, {
+          trigger: args.trigger === 'manual' ? 'manual' : 'bot',
+          silent: true,
+          config: overrides,
+        });
+        results.push({ id, ...result });
+      }
+      return toolText({ results });
+    },
+  }));
+
+  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.report`, {
+    async execute(args = {}) {
+      const task = taskById(store, String(args.id ?? ''));
+      if (!task) return toolError(`No task with id "${args.id}".`);
+      if (!task.dispatch || task.dispatch.state === 'none') return toolError('This task has no run to report on.');
+      const parts = [];
+      if (args.summary) parts.push(String(args.summary));
+      if (Array.isArray(args.files) && args.files.length) {
+        parts.push('', '**改动文件**', ...args.files.map(file => `- ${file}`));
+      }
+      if (args.tests) parts.push('', '**验证**', String(args.tests));
+      if (args.risks) parts.push('', '**遗留风险**', String(args.risks));
+      if (!parts.length) return toolError('Pass `summary` (and optionally files, tests, risks).');
+      const dispatch = submitReport(store, task.id, parts.join('\n'), args.failed === true ? 'failed' : '');
+      commit();
+      return toolText({ ok: true, id: task.id, state: dispatch.state });
+    },
+  }));
+
   disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.projects`, {
     async execute() {
       return toolText({
@@ -1589,5 +1781,615 @@ function registerContextProvider() {
       if (task.notes) lines.push('', task.notes);
       return { title: task.title, content: lines.join('\n') };
     },
+  });
+}
+
+// ---------------------------------------------------------------- automated runs
+
+const dispatchCache = { projects: [], agents: [], loadedAt: 0 };
+const dispatchDefaults = { agentId: '', projectId: '' };
+
+function readDispatchDefaults() {
+  const agentId = config.get(KEY.dispatchAgent);
+  if (typeof agentId === 'string' && agentId) dispatchDefaults.agentId = agentId;
+  const projectId = config.get(KEY.dispatchProject);
+  if (typeof projectId === 'string' && projectId) dispatchDefaults.projectId = projectId;
+}
+
+async function loadDispatchTargets(force = false) {
+  if (!force && dispatchCache.loadedAt && Date.now() - dispatchCache.loadedAt < 60_000) return dispatchCache;
+  const [allProjects, allAgents] = await Promise.all([projects.all(), agents.list()]);
+  dispatchCache.projects = (Array.isArray(allProjects) ? allProjects : []).map(item => ({
+    id: String(item.id),
+    name: String(item.name ?? item.path ?? item.id),
+    path: String(item.path ?? ''),
+    deviceKey: String(item.deviceKey ?? 'local'),
+    locationKind: String(item.locationKind ?? 'local'),
+    sshHost: item.sshHost ?? '',
+    remoteHost: item.remoteHost ?? '',
+  }));
+  dispatchCache.agents = (Array.isArray(allAgents) ? allAgents : [])
+    .filter(agent => agent && agent.id)
+    .map(agent => ({ id: String(agent.id), name: String(agent.name ?? agent.id), installed: agent.installed !== false }));
+  dispatchCache.loadedAt = Date.now();
+  return dispatchCache;
+}
+
+function locationLabel(project) {
+  if (project.locationKind === 'remote') return t(`云主机 ${project.remoteHost || ''}`.trim(), `Cloud ${project.remoteHost || ''}`.trim());
+  if (project.locationKind === 'ssh') return `SSH ${project.sshHost || ''}`.trim();
+  return t('本机', 'Local');
+}
+
+function projectTargetOptions() {
+  return dispatchCache.projects.map(project => ({
+    value: project.id,
+    label: `${locationLabel(project)} · ${project.name}`,
+  }));
+}
+
+function agentOptions() {
+  const installed = dispatchCache.agents.filter(agent => agent.installed);
+  if (installed.length) return installed.map(agent => ({ value: agent.id, label: agent.name }));
+  return dispatchCache.agents.map(agent => ({ value: agent.id, label: agent.name }));
+}
+
+function projectRecord(projectId) {
+  return dispatchCache.projects.find(project => project.id === projectId) ?? null;
+}
+
+function resolveDispatchConfig(task) {
+  const dispatch = task.dispatch ?? {};
+  const fallbackAgent = dispatchCache.agents.find(agent => agent.installed) ?? dispatchCache.agents[0] ?? null;
+  const project = projectRecord(dispatch.projectId) ?? projectRecord(dispatchDefaults.projectId)
+    ?? (projects.current ? projectRecord(projects.current.id) : null)
+    ?? dispatchCache.projects[0]
+    ?? null;
+  const agentId = dispatch.agentId || dispatchDefaults.agentId || fallbackAgent?.id || '';
+  return {
+    agentId,
+    agentName: dispatch.agentName || dispatchCache.agents.find(agent => agent.id === agentId)?.name || '',
+    projectId: project?.id ?? '',
+    projectName: project?.name ?? '',
+    deviceKey: project?.deviceKey ?? '',
+    model: dispatch.model || '',
+    prompt: dispatch.prompt || '',
+  };
+}
+
+function agentNameOf(agentId) {
+  return dispatchCache.agents.find(agent => agent.id === agentId)?.name ?? agentId;
+}
+
+function buildBrief(task) {
+  const dispatch = task.dispatch ?? {};
+  const project = projectName(task.projectId);
+  const lines = [
+    `# 待办任务：${task.title}`,
+    '',
+    `- 任务 ID：${task.id}（提交报告时使用）`,
+    `- 待办项目：${project}`,
+    `- 计划日期：${task.day}`,
+    `- 截止日期：${task.due || t('未设置', 'none')}`,
+    `- 优先级：${PRIORITIES[task.priority]?.label ?? '普通'}`,
+  ];
+  if (task.notes) lines.push('', '## 任务描述', task.notes);
+  if (dispatch.feedback) lines.push('', '## 上一轮被打回的原因（本次必须解决）', dispatch.feedback);
+  if (dispatch.prompt) lines.push('', '## 额外要求', dispatch.prompt);
+  lines.push(
+    '',
+    '## 执行要求',
+    '1. 开始前用 2-4 行复述你的理解与计划；需求不明确时先列出待确认项，不要猜着大改。',
+    `2. 完成后调用 MCP 工具 \`todo_report\`，参数 id 填上面的任务 ID（${task.id}），提交：做了什么、改了哪些文件、如何验证、遗留风险。`,
+    '3. 只改与本任务相关的代码，不要顺手重构无关文件。',
+    '4. 报告是给人复核用的：写清楚结论和可验证的证据（命令、日志、链接）。',
+  );
+  return lines.join('\n');
+}
+
+function findTaskBySession(itemId) {
+  if (!itemId) return null;
+  return store.tasks.find(task => task.dispatch?.sessionId === itemId) ?? null;
+}
+
+async function waitForProject(projectId, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (projects.current?.id === projectId) return true;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  return projects.current?.id === projectId;
+}
+
+async function startTask(taskId, options = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return { ok: false, error: 'not found' };
+  if (isRunning(task)) return { ok: false, error: 'already running' };
+  const config = { ...resolveDispatchConfig(task), ...(options.config ?? {}) };
+  if (!config.agentId || (!config.projectId && !projects.current)) {
+    if (!options.silent) await openDispatchDialog(taskId);
+    return { ok: false, error: 'not configured' };
+  }
+  return runTask(taskId, { trigger: options.trigger ?? 'manual', silent: options.silent, config: options.config });
+}
+
+async function runTask(taskId, options = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return { ok: false, error: 'not found' };
+  if (isRunning(task)) return { ok: false, error: 'already running' };
+  const config = { ...resolveDispatchConfig(task), ...(options.config ?? {}) };
+  if (!config.agentId) return { ok: false, error: 'no agent' };
+
+  try {
+    if (config.projectId && projects.current?.id !== config.projectId) {
+      await projects.select(config.projectId);
+      if (!await waitForProject(config.projectId)) {
+        throw new Error(t('无法切换到目标项目，请先在 Octopus 里打开它', 'Could not switch to the target project'));
+      }
+    }
+  } catch (error) {
+    const message = error?.message ?? String(error);
+    finishRun(store, task.id, { error: message });
+    if (!options.silent) ui.toast(t(`执行失败：${message}`, `Run failed: ${message}`), { kind: 'error' });
+    commit();
+    return { ok: false, error: message };
+  }
+
+  const project = projectRecord(config.projectId);
+  // Build the brief before startRun() consumes the rejection feedback into history.
+  const brief = buildBrief(task);
+  startRun(store, task.id, {
+    trigger: options.trigger ?? 'manual',
+    agentId: config.agentId,
+    agentName: agentNameOf(config.agentId),
+    projectId: config.projectId,
+    projectName: project?.name ?? config.projectName,
+    deviceKey: project?.deviceKey ?? '',
+    model: config.model,
+    prompt: config.prompt,
+  });
+  commit();
+  if (!options.silent) ui.toast(t(`已派发给 ${agentNameOf(config.agentId)}`, `Sent to ${agentNameOf(config.agentId)}`), { kind: 'info' });
+
+  try {
+    const itemId = await agents.launch(config.agentId, {
+      workingDirectory: project?.path || undefined,
+      model: config.model || undefined,
+      prompt: brief,
+    });
+    attachRunSession(store, task.id, itemId);
+    saveSoon(0);
+    refreshSurfaces();
+    return { ok: true, itemId, taskId: task.id };
+  } catch (error) {
+    const message = error?.message ?? String(error);
+    finishRun(store, task.id, { error: message });
+    commit();
+    if (!options.silent) ui.toast(t(`启动失败：${message}`, `Launch failed: ${message}`), { kind: 'error' });
+    return { ok: false, error: message };
+  }
+}
+
+function handleTurnFinished(payload) {
+  const task = findTaskBySession(payload?.itemId);
+  if (!task || task.dispatch?.state !== 'running') return;
+  finishRun(store, task.id, {
+    error: payload?.error,
+    stopReason: payload?.cancelled ? 'cancelled' : payload?.stopReason,
+    durationSeconds: payload?.durationSeconds,
+    totalTokens: payload?.totalTokens,
+  });
+  const failed = task.dispatch.state === 'failed';
+  saveSoon();
+  refreshSurfaces();
+  ui.toast(
+    failed
+      ? t(`「${task.title}」执行失败`, `"${task.title}" failed`)
+      : t(`「${task.title}」执行完成，等待复核`, `"${task.title}" finished — review it`),
+    {
+      kind: failed ? 'error' : 'success',
+      actions: [{
+        label: failed ? t('查看', 'Details') : t('复核', 'Review'),
+        onClick: () => openReportDialog(task.id),
+      }],
+    },
+  );
+}
+
+function handleSessionEnded(payload) {
+  const task = findTaskBySession(payload?.itemId);
+  if (!task || task.dispatch?.state !== 'running') return;
+  finishRun(store, task.id, {
+    error: t('Agent 会话已结束', 'The agent session ended'),
+    stopReason: 'session-ended',
+  });
+  saveSoon();
+  refreshSurfaces();
+}
+
+function acceptTask(taskId, options = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return;
+  acceptRun(store, taskId, { complete: options.complete === true, note: options.note });
+  commit({ toast: t(`「${task.title}」已通过复核`, `"${task.title}" accepted`), kind: 'success' });
+}
+
+async function openRejectDialog(taskId) {
+  const task = taskById(store, taskId);
+  if (!task) return;
+  const feedback = await ui.prompt({
+    title: t('打回重做', 'Send back'),
+    description: t('写清楚哪里不对、需要怎么改；下一轮会带着这段反馈重新执行。', 'What is wrong, and what should change? The next run starts with this note.'),
+    placeholder: t('例如：导出字段顺序错了，应该按模板顺序', 'e.g. the exported columns are in the wrong order'),
+    confirmLabel: t('打回并重做', 'Send back and rerun'),
+  });
+  if (feedback === null || feedback === undefined) return;
+  rejectRun(store, taskId, String(feedback));
+  commit();
+  await startTask(taskId, { trigger: 'manual' });
+}
+
+function cancelTask(taskId) {
+  const task = taskById(store, taskId);
+  if (!task) return;
+  const itemId = task.dispatch?.sessionId;
+  if (itemId) {
+    void sessions.cancel(itemId).catch(error => ctx?.log?.warn?.(`cancel failed: ${error?.message ?? error}`));
+  }
+  finishRun(store, taskId, { error: t('已取消', 'Cancelled'), stopReason: 'cancelled' });
+  commit({ toast: t('已取消执行', 'Run cancelled'), kind: 'info' });
+}
+
+function openReportDialog(taskId) {
+  const task = taskById(store, taskId);
+  if (!task) return;
+  const dispatch = task.dispatch ?? {};
+  const label = runLabel(task);
+  const meta = [
+    dispatch.agentName || dispatch.agentId,
+    dispatch.projectName,
+    dispatch.state === 'review' ? t('待复核', 'review') : label?.text,
+    dispatch.durationSeconds ? `${Math.round(dispatch.durationSeconds)}s` : '',
+    dispatch.totalTokens ? `${dispatch.totalTokens} tokens` : '',
+    dispatch.attempts ? t(`第 ${dispatch.attempts} 次`, `attempt ${dispatch.attempts}`) : '',
+  ].filter(Boolean).join(' · ');
+  void ui.showDialog({
+    title: t(`执行报告 · ${task.title}`, `Run report · ${task.title}`),
+    size: 'md',
+    render: ({ close }) => ui.column({ gap: 0.9, height: 520, width: 'fill' }, [
+      ui.text(meta, { variant: 'caption', color: 'secondary', truncate: true }),
+      dispatch.feedback ? ui.alert({ kind: 'warning', title: t('上一轮打回原因', 'Last rejection'), description: dispatch.feedback }) : null,
+      dispatch.error ? ui.alert({ kind: 'danger', title: t('错误', 'Error'), description: dispatch.error }) : null,
+      ui.scroll({ direction: 'vertical', grow: 1 }, dispatch.report
+        ? ui.markdown(dispatch.report)
+        : ui.column({ gap: 0.5 }, [
+          ui.text(t('这一轮没有提交报告。', 'No report was submitted for this run.'), { variant: 'caption', color: 'muted' }),
+          ui.text(t('可以打开 Agent 会话看看它做了什么，或者直接打回重做。', 'Open the agent session to see what happened, or send it back.'), { variant: 'caption', color: 'muted' }),
+        ])),
+      ui.row({ gap: 0.5, align: 'center', wrap: true }, [
+        task.dispatch?.sessionId
+          ? ui.button({
+            label: t('打开会话', 'Open session'),
+            size: 'sm',
+            variant: 'ghost',
+            icon: 'lucide:external-link',
+            onClick: () => { void workspace.activate(task.dispatch.sessionId).catch(() => {}); },
+          })
+          : null,
+        ui.row({ grow: 1 }),
+        dispatch.state === 'review'
+          ? ui.button({ label: t('打回', 'Send back'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => { close(false); void openRejectDialog(task.id); } })
+          : null,
+        dispatch.state === 'review'
+          ? ui.button({ label: t('通过', 'Accept'), size: 'sm', variant: 'primary', onClick: () => { acceptTask(task.id); close(true); } })
+          : ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(undefined) }),
+      ]),
+    ]),
+  });
+}
+
+async function openDispatchDialog(taskId, options = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return;
+  try {
+    await loadDispatchTargets(true);
+  } catch (error) {
+    ui.toast(t(`读取项目/Agent 失败：${error?.message ?? error}`, `Could not list projects/agents: ${error?.message ?? error}`), { kind: 'error' });
+    return;
+  }
+  if (!dispatchCache.projects.length) {
+    ui.toast(t('还没有打开过任何项目', 'No projects yet'), { kind: 'warning' });
+    return;
+  }
+  if (!dispatchCache.agents.length) {
+    ui.toast(t('没有可用的 Agent', 'No agents available'), { kind: 'warning' });
+    return;
+  }
+
+  const current = resolveDispatchConfig(task);
+  const draft = {
+    agentId: current.agentId || agentOptions()[0]?.value || '',
+    projectId: current.projectId || projectTargetOptions()[0]?.value || '',
+    model: current.model,
+    prompt: current.prompt,
+    rev: 0,
+  };
+
+  void ui.showDialog({
+    title: t('派发执行', 'Run with an agent'),
+    size: 'md',
+    render: ({ close }) => ui.column({ gap: 1, height: 430, width: 'fill' }, [
+      ui.text(task.title, { variant: 'heading', truncate: true }),
+      ui.text(
+        t('Agent 会在选定的项目里执行这条待办，完成后用 todo_report 提交报告，你在待办里复核。',
+          'The agent works in the chosen project, then submits a report through todo_report; you review it here.'),
+        { variant: 'caption', color: 'muted' },
+      ),
+      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 1 }, [
+        ui.select({
+          label: t('执行 Agent', 'Agent'),
+          options: agentOptions(),
+          value: draft.agentId,
+          onChange: value => { draft.agentId = value; },
+        }),
+        ui.select({
+          label: t('执行项目（本机 / 云主机 / SSH）', 'Project (local / cloud / SSH)'),
+          options: projectTargetOptions(),
+          value: draft.projectId,
+          onChange: value => { draft.projectId = value; },
+        }),
+        ui.input({
+          label: t('模型（可选）', 'Model (optional)'),
+          placeholder: t('留空使用 Agent 默认模型', 'Leave empty for the agent default'),
+          value: draft.model,
+          onChange: value => { draft.model = value; },
+        }),
+        ui.textarea({
+          label: t('额外要求（可选）', 'Extra instructions (optional)'),
+          placeholder: t('例如：先跑测试；不要改数据库迁移；报告里附上接口示例。', 'e.g. run the tests first; do not touch migrations; include an API example'),
+          value: draft.prompt,
+          rows: 3,
+          onChange: value => { draft.prompt = value; },
+        }),
+        ui.text(
+          t('触发方式：手动；Bot 或其它 Agent 也可以调用 todo_dispatch 工具触发同一条待办。',
+            'Trigger: manual — bots and agents can trigger the same task with the todo_dispatch tool.'),
+          { variant: 'caption', color: 'muted' },
+        ),
+      ])),
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.text(t('执行记录会保留在任务上', 'Run history stays on the task'), { variant: 'caption', color: 'muted', grow: 1 }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
+        ui.button({
+          label: options.configureOnly ? t('保存', 'Save') : t('保存并执行', 'Save and run'),
+          size: 'sm',
+          variant: 'primary',
+          icon: 'lucide:play',
+          onClick: () => {
+            updateDispatch(store, task.id, {
+              agentId: draft.agentId,
+              agentName: agentNameOf(draft.agentId),
+              projectId: draft.projectId,
+              projectName: projectRecord(draft.projectId)?.name ?? '',
+              deviceKey: projectRecord(draft.projectId)?.deviceKey ?? '',
+              model: draft.model.trim(),
+              prompt: draft.prompt.trim(),
+            });
+            dispatchDefaults.agentId = draft.agentId;
+            dispatchDefaults.projectId = draft.projectId;
+            void config.set(KEY.dispatchAgent, draft.agentId);
+            void config.set(KEY.dispatchProject, draft.projectId);
+            commit();
+            close(true);
+            if (!options.configureOnly) void runTask(task.id, { trigger: 'manual' });
+          },
+        }),
+      ]),
+    ]),
+  });
+}
+
+// ---------------------------------------------------------------- import / export
+
+function exportScopeTasks(scope) {
+  const today = dayKey();
+  const start = weekDays(today)[0];
+  const end = weekDays(today)[6];
+  return store.tasks
+    .filter(task => scope === 'all'
+      || (scope === 'today' ? task.day === today : task.day >= start && task.day <= end))
+    .sort((left, right) => (left.day < right.day ? -1 : left.day > right.day ? 1 : left.order - right.order));
+}
+
+function exportRows(scope) {
+  return exportScopeTasks(scope).map(task => taskToRow(task, projectName(task.projectId)));
+}
+
+function serializeExport(format, rows) {
+  if (format === 'md') return { text: toMarkdown(rows, t('待办清单', 'Todo list')) };
+  if (format === 'json') return { text: toJson(rows) };
+  if (format === 'xlsx') return { bytes: toXlsx(rows) };
+  return { text: toCsv(rows) };
+}
+
+async function exportToFile(draft, invalidate) {
+  const format = FORMATS.find(item => item.id === draft.format) ?? FORMATS[0];
+  const rows = exportRows(draft.scope);
+  if (!rows.length) {
+    ui.toast(t('这个范围里没有待办', 'Nothing to export in this range'), { kind: 'info' });
+    return;
+  }
+  const name = `todo-${draft.scope === 'today' ? dayKey() : draft.scope}-${dayKey()}.${format.extension}`;
+  const target = await ui.pickSaveLocation({
+    title: t('导出待办', 'Export todos'),
+    defaultName: name,
+    filters: [{ name: format.label, extensions: [format.extension] }],
+  });
+  if (!target) return;
+  const payload = serializeExport(format.id, rows);
+  try {
+    if (payload.bytes) await fs.writeBytes(target, payload.bytes, { create: true, overwrite: true });
+    else await fs.writeText(target, payload.text, { create: true, overwrite: true });
+    ui.toast(t(`已导出 ${rows.length} 项到 ${target}`, `Exported ${rows.length} task(s) to ${target}`), { kind: 'success' });
+    invalidate();
+  } catch (error) {
+    ui.toast(t(`导出失败：${error?.message ?? error}`, `Export failed: ${error?.message ?? error}`), { kind: 'error' });
+  }
+}
+
+function detectFormat(name) {
+  const lower = String(name ?? '').toLowerCase();
+  if (lower.endsWith('.xlsx')) return 'xlsx';
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'md';
+  if (lower.endsWith('.json')) return 'json';
+  return 'csv';
+}
+
+async function readImportFile(file) {
+  const format = detectFormat(file);
+  if (format === 'xlsx') return { format, rows: readXlsx(await fs.readBytes(file)) };
+  const text = await fs.readText(file);
+  if (format === 'md') return { format, rows: parseMarkdown(text) };
+  if (format === 'json') return { format, rows: parseJsonRows(text) };
+  return { format, rows: parseCsv(text) };
+}
+
+function openDataDialog() {
+  const draft = { format: 'csv', scope: 'today', autoCreate: true, preview: null, message: '', busy: false };
+
+  const loadPreview = async invalidate => {
+    draft.busy = true;
+    draft.message = t('选择文件…', 'Pick a file…');
+    invalidate();
+    try {
+      const file = await ui.pickFile({
+        title: t('导入待办', 'Import todos'),
+        filters: [{ name: 'CSV / Markdown / Excel / JSON', extensions: ['csv', 'md', 'markdown', 'xlsx', 'json'] }],
+      });
+      if (!file) { draft.busy = false; draft.message = ''; invalidate(); return; }
+      const { format, rows } = await readImportFile(file);
+      if (!rows.length) throw new Error(t('文件里没有能识别的行', 'No readable rows in that file'));
+      const { items, errors } = rowsToImport(rows, {
+        today: dayKey(),
+        defaultProject: projectName(defaultProjectId()),
+      });
+      if (!items.length) throw new Error(t('没有可导入的待办（检查标题列）', 'Nothing to import — check the title column'));
+      const preview = planImport(store, items, { autoCreate: draft.autoCreate });
+      draft.preview = { ...preview, errors, file, format, items };
+      draft.message = t(
+        `已读取 ${items.length} 行：新增 ${preview.created}，更新 ${preview.updated}${errors.length ? `，跳过 ${errors.length}` : ''}`,
+        `${items.length} row(s): ${preview.created} new, ${preview.updated} updated${errors.length ? `, ${errors.length} skipped` : ''}`,
+      );
+    } catch (error) {
+      draft.preview = null;
+      draft.message = t(`导入失败：${error?.message ?? error}`, `Import failed: ${error?.message ?? error}`);
+    } finally {
+      draft.busy = false;
+      invalidate();
+    }
+  };
+
+  void ui.showDialog({
+    title: t('导入 / 导出', 'Import / export'),
+    size: 'md',
+    render: ({ close, invalidate }) => ui.column({ gap: 1, height: 500, width: 'fill' }, [
+      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 1.2 }, [
+        ui.column({ gap: 0.6 }, [
+          ui.row({ gap: 0.5, align: 'center' }, [
+            ui.icon('lucide:download', { size: 'sm', color: 'accent' }),
+            ui.text(t('导出', 'Export'), { variant: 'heading' }),
+          ]),
+          ui.text(t('列：ID、标题、项目、计划日期、截止日期、优先级、状态、焦点、备注、创建时间、顺延、执行状态、报告。',
+            'Columns: id, title, project, planned day, due, priority, status, focus, notes, created, carried, run state, report.'),
+            { variant: 'caption', color: 'muted' }),
+          ui.row({ gap: 0.75, align: 'center', wrap: true }, [
+            ui.select({
+              label: t('格式', 'Format'),
+              options: FORMATS.map(item => ({ value: item.id, label: item.label })),
+              value: draft.format,
+              width: 130,
+              onChange: value => { draft.format = value; },
+            }),
+            ui.select({
+              label: t('范围', 'Range'),
+              options: [
+                { value: 'today', label: t('今天', 'Today') },
+                { value: 'week', label: t('本周', 'This week') },
+                { value: 'all', label: t('全部', 'Everything') },
+              ],
+              value: draft.scope,
+              width: 130,
+              onChange: value => { draft.scope = value; },
+            }),
+            ui.button({
+              label: t('导出到文件…', 'Export to file…'),
+              size: 'sm',
+              variant: 'primary',
+              icon: 'lucide:download',
+              onClick: () => exportToFile(draft, invalidate),
+            }),
+          ]),
+        ]),
+        ui.divider(),
+        ui.column({ gap: 0.6 }, [
+          ui.row({ gap: 0.5, align: 'center' }, [
+            ui.icon('lucide:upload', { size: 'sm', color: 'accent' }),
+            ui.text(t('导入', 'Import'), { variant: 'heading' }),
+          ]),
+          ui.text(t('CSV / Markdown 表格 / Excel(.xlsx) / JSON 都可以；有 ID 就按 ID 更新，否则按标题 + 计划日期匹配。',
+            'CSV, Markdown tables, .xlsx or JSON. Rows with an id update that task; others match by title + planned day.'),
+            { variant: 'caption', color: 'muted' }),
+          ui.row({ gap: 0.75, align: 'center', wrap: true }, [
+            ui.button({
+              label: t('选择文件…', 'Pick a file…'),
+              size: 'sm',
+              icon: 'lucide:upload',
+              loading: draft.busy,
+              onClick: () => loadPreview(invalidate),
+            }),
+            ui.switch({
+              label: t('自动创建不存在的项目', 'Create missing projects'),
+              value: draft.autoCreate,
+              onChange: value => {
+                draft.autoCreate = value === true;
+                if (draft.preview?.items) {
+                  draft.preview = { ...planImport(store, draft.preview.items, { autoCreate: draft.autoCreate }), errors: draft.preview.errors, file: draft.preview.file, format: draft.preview.format, items: draft.preview.items };
+                }
+              },
+            }),
+          ]),
+          draft.message ? ui.text(draft.message, { variant: 'caption', color: draft.preview ? 'secondary' : 'warning' }) : null,
+          draft.preview ? ui.column({ gap: 0.4 }, [
+            ui.divider(),
+            ui.text(t('预览', 'Preview'), { variant: 'caption', color: 'secondary' }),
+            ui.text(`${draft.preview.file}`, { variant: 'caption', color: 'muted', truncate: true }),
+            ...draft.preview.errors.slice(0, 5).map(error => ui.text(
+              t(`第 ${error.row} 行：${error.message}`, `Row ${error.row}: ${error.message}`),
+              { variant: 'caption', color: 'warning' },
+            )),
+            ui.row({ gap: 0.5, align: 'center' }, [
+              ui.row({ grow: 1 }),
+              ui.button({
+                label: t(`确认导入（新增 ${draft.preview.created} / 更新 ${draft.preview.updated}）`, `Import ${draft.preview.created} new, ${draft.preview.updated} updated`),
+                size: 'sm',
+                variant: 'primary',
+                icon: 'lucide:check',
+                onClick: () => {
+                  const result = applyImport(store, draft.preview);
+                  draft.preview = null;
+                  draft.message = '';
+                  commit({ toast: t(`已导入：新增 ${result.created}，更新 ${result.updated}`, `Imported: ${result.created} new, ${result.updated} updated`), kind: 'success' });
+                  invalidate();
+                },
+              }),
+            ]),
+          ]) : null,
+        ]),
+      ])),
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.text(t(`当前共 ${store.tasks.length} 项`, `${store.tasks.length} task(s)`), { variant: 'caption', color: 'muted', grow: 1 }),
+        ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(undefined) }),
+      ]),
+    ]),
   });
 }

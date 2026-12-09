@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.1.0",
-  "description": "A calm, day-first personal to-do board: plan one day at a time, map every task to a project, keep due and created dates visible, and let agents add or complete tasks through MCP tools.",
+  "version": "0.2.0",
+  "description": "A calm, day-first personal to-do board that can dispatch tasks to an agent in a local, cloud-host or SSH project, collect the run report, and let you accept or send the work back. Import/export CSV, Markdown, XLSX and JSON.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -20,11 +20,17 @@
       "access": "write"
     },
     "agents": {
-      "context": true
+      "launch": true,
+      "context": true,
+      "sessions": [
+        "read",
+        "control"
+      ]
     },
     "mcp": {
       "tools": true
-    }
+    },
+    "projects": "read"
   },
   "contributes": {
     "views": [
@@ -108,6 +114,16 @@
             "title": "待办：添加到今天"
           }
         }
+      },
+      {
+        "id": "mrsealhh.todo.importExport",
+        "title": "Octo Todo: Import / Export",
+        "category": "Octo Todo",
+        "localized": {
+          "zh-CN": {
+            "title": "待办：导入 / 导出"
+          }
+        }
       }
     ],
     "statusBar": [
@@ -163,6 +179,30 @@
             "zh-CN": {
               "label": "昨天及更早的未完成待办",
               "description": "ask=在今日面板顶部提示顺延；auto=打开时自动顺延到今天；off=原样留在原来的日期。"
+            }
+          }
+        },
+        "mrsealhh.todo.dispatchAgent": {
+          "type": "string",
+          "default": "",
+          "label": "Default agent for runs",
+          "description": "Agent id such as opencode or claude. The dispatch dialog also remembers the last choice.",
+          "localized": {
+            "zh-CN": {
+              "label": "默认执行 Agent",
+              "description": "例如 opencode、claude；派发对话框也会自动记住上次的选择。"
+            }
+          }
+        },
+        "mrsealhh.todo.dispatchProject": {
+          "type": "string",
+          "default": "",
+          "label": "Default project for runs",
+          "description": "Octopus project id. Leave empty to use the last project chosen in the dispatch dialog.",
+          "localized": {
+            "zh-CN": {
+              "label": "默认执行项目",
+              "description": "Octopus 项目 id；留空则使用派发对话框上次选择的项目。"
             }
           }
         }
@@ -334,6 +374,98 @@
           "type": "object",
           "properties": {}
         }
+      },
+      {
+        "id": "mrsealhh.todo.tools.dispatch",
+        "name": "todo_dispatch",
+        "description": "Start an automated run for one or more todo items in an Octopus project. The agent receives the task brief and must report with todo_report. Use this when a bot or another agent should trigger the work.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "One task id, e.g. t12."
+            },
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Several task ids."
+            },
+            "project": {
+              "type": "string",
+              "description": "Octopus project id or name (local, cloud host or SSH)."
+            },
+            "agent": {
+              "type": "string",
+              "description": "Agent id or name, e.g. opencode."
+            },
+            "model": {
+              "type": "string",
+              "description": "Optional model id."
+            },
+            "prompt": {
+              "type": "string",
+              "description": "Extra instructions appended to the task brief."
+            },
+            "trigger": {
+              "type": "string",
+              "enum": [
+                "bot",
+                "manual"
+              ],
+              "description": "Who triggered the run; defaults to bot."
+            }
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.tools.report",
+        "name": "todo_report",
+        "description": "Submit the report for a running todo item. Call it before the turn ends so the person can review the run in the todo board.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Task id from the brief."
+            },
+            "summary": {
+              "type": "string",
+              "description": "What was done, concisely."
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Changed files or paths."
+            },
+            "tests": {
+              "type": "string",
+              "description": "How it was verified (commands, results)."
+            },
+            "risks": {
+              "type": "string",
+              "description": "Open questions or risks."
+            },
+            "failed": {
+              "type": "boolean",
+              "description": "Mark the run as failed instead of ready for review."
+            }
+          },
+          "required": [
+            "id",
+            "summary"
+          ]
+        }
       }
     ],
     "contextProviders": [
@@ -368,7 +500,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：一条条待办映射到项目，带截止与创建时间；勾完即归档，未完成可顺延；Agent 也能通过 MCP 工具读取和更新你的今日计划。"
+      "description": "每天只计划当天的事：待办映射到项目，带截止、创建时间与执行状态；可一键派发给本机/云主机/SSH 项目里的 Agent，执行完回传报告，你在待办里复核或打回重做；支持 CSV/Markdown/Excel/JSON 导入导出。"
     }
   }
 }

@@ -13,6 +13,25 @@ export const calls = {
   status: [],
   openedViews: [],
   timers: [],
+  launches: [],
+  selectedProjects: [],
+  sessionPrompts: [],
+  cancelledSessions: [],
+  turnFinished: [],
+  sessionEnded: [],
+  dialogTree: null,
+  statusBarItem: null,
+};
+
+/** Per-test host fixtures. */
+export const fixtures = {
+  projects: [],
+  agents: [{ id: 'opencode', name: 'OpenCode', installed: true }],
+  pickFile: null,
+  pickSave: null,
+  currentProjectId: null,
+  launchId: 'item-1',
+  failLaunch: null,
 };
 
 export const env = {
@@ -126,13 +145,13 @@ export const ui = {
   confirm: async () => true,
   prompt: async () => null,
   pick: async () => null,
-  pickFile: async () => null,
+  pickFile: async () => fixtures.pickFile,
   pickFolder: async () => null,
-  pickSaveLocation: async () => null,
+  pickSaveLocation: async () => fixtures.pickSave,
   showDialog: async options => {
     const state = { closed: false };
-    const api = { close: () => { state.closed = true; }, invalidate: () => {} };
-    options.render?.(api);
+    const draw = () => { calls.dialogTree = options.render?.({ close: () => { state.closed = true; }, invalidate: () => draw() }) ?? null; };
+    draw();
     return undefined;
   },
   withProgress: async (options, task) => task({ report() {}, signal: { aborted: false } }),
@@ -211,15 +230,19 @@ export const mcp = {
 };
 
 export const agents = {
+  list: async () => fixtures.agents,
+  launch: async (agentId, options = {}) => {
+    if (fixtures.failLaunch) throw new Error(fixtures.failLaunch);
+    calls.launches.push({ agentId, options });
+    return fixtures.launchId;
+  },
+  launchOnSurface: async (agentId, options = {}) => agents.launch(agentId, options),
   registerContextProvider(id, impl) {
     calls.contextProviders.set(id, impl);
     return disposable(() => calls.contextProviders.delete(id));
   },
   registerLaunchContributor: () => disposable(),
   registerApprovalHook: () => disposable(),
-  list: async () => [],
-  launch: async () => 'item',
-  launchOnSurface: async () => 'item',
   onSignal: () => disposable(),
   lastSignal: () => null,
   sessions: [],
@@ -228,24 +251,41 @@ export const agents = {
 export const sessions = {
   list: async () => [],
   active: undefined,
+  sendPrompt: async (itemId, prompt) => { calls.sessionPrompts.push({ itemId, prompt }); return true; },
+  cancel: async itemId => { calls.cancelledSessions.push(itemId); return true; },
   onDidStartSession: () => disposable(),
-  onDidEndSession: () => disposable(),
+  onDidEndSession: listener => { calls.sessionEnded.push(listener); return disposable(); },
   onDidStartTurn: () => disposable(),
-  onDidFinishTurn: () => disposable(),
+  onDidFinishTurn: listener => { calls.turnFinished.push(listener); return disposable(); },
   onDidChangeState: () => disposable(),
 };
 
+/** Test helpers: fire the host session events the plugin subscribed to. */
+export function emitTurnFinished(payload) {
+  for (const listener of calls.turnFinished) listener(payload);
+}
+export function emitSessionEnded(payload) {
+  for (const listener of calls.sessionEnded) listener(payload);
+}
+
 export const projects = {
-  current: undefined,
+  get current() {
+    return fixtures.projects.find(project => project.id === fixtures.currentProjectId) ?? undefined;
+  },
   onDidChangeCurrent: () => disposable(),
   onDidChangeProjects: () => disposable(),
-  all: async () => [],
+  all: async () => fixtures.projects,
   groups: async () => [],
   items: async () => [],
-  select: async () => true,
+  select: async projectId => {
+    calls.selectedProjects.push(projectId);
+    fixtures.currentProjectId = projectId;
+    return true;
+  },
 };
 
 export const workspace = {
+  activate: async itemId => { calls.openedViews.push(itemId); return true; },
   openView: async viewId => { calls.openedViews.push(viewId); },
   openFile: async () => true,
   activate: async () => true,
@@ -256,11 +296,21 @@ export const workspace = {
 };
 
 export const net = { fetch: async () => { throw new Error('mock net.fetch'); } };
+const files = new Map();
 export const fs = {
-  readText: async () => { throw new Error('mock fs.readText'); },
-  writeText: async () => true,
-  exists: async () => false,
+  readText: async path => {
+    const key = String(path);
+    if (!files.has(key)) throw new Error(`mock fs: ${key} does not exist`);
+    return files.get(key);
+  },
+  readBytes: async path => new Uint8Array(Buffer.from(await fs.readText(path), 'utf8')),
+  writeText: async (path, text) => { files.set(String(path), String(text)); return true; },
+  writeBytes: async (path, bytes) => { files.set(String(path), Buffer.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).toString('base64')); return true; },
+  exists: async path => files.has(String(path)),
+  delete: async path => files.delete(String(path)),
 };
+export function seedFile(path, content) { files.set(String(path), content); }
+export function readFile(path) { return files.get(String(path)); }
 export const process = { run: async () => ({ exitCode: 0, stdout: '', stderr: '' }) };
 export const secrets = { get: async () => undefined, set: async () => true, delete: async () => true };
 export const shell = { open: async () => true };
@@ -274,6 +324,19 @@ export const scheduler = {
 
 export function resetCalls() {
   calls.toasts.length = 0;
+  calls.launches.length = 0;
+  calls.selectedProjects.length = 0;
+  calls.sessionPrompts.length = 0;
+  calls.cancelledSessions.length = 0;
+  calls.turnFinished.length = 0;
+  calls.sessionEnded.length = 0;
+  calls.dialogTree = null;
+  fixtures.pickFile = null;
+  fixtures.pickSave = null;
+  fixtures.failLaunch = null;
+  fixtures.currentProjectId = null;
+  fixtures.launchId = 'item-1';
+  fixtures.projects = [];
   calls.commands.clear();
   calls.views.clear();
   calls.panels.clear();

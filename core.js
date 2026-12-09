@@ -14,6 +14,70 @@ export const PRIORITIES = [
   { value: 2, id: 'urgent', label: '紧急' },
 ];
 
+/** Lifecycle of an automated run attached to a task. */
+export const RUN_STATES = ['none', 'queued', 'running', 'review', 'accepted', 'rework', 'failed'];
+
+export function emptyDispatch() {
+  return {
+    state: 'none',
+    trigger: 'manual',
+    agentId: '',
+    agentName: '',
+    projectId: '',
+    projectName: '',
+    deviceKey: '',
+    model: '',
+    prompt: '',
+    sessionId: '',
+    attempts: 0,
+    startedAt: 0,
+    finishedAt: 0,
+    report: '',
+    reportAt: 0,
+    stopReason: '',
+    durationSeconds: 0,
+    totalTokens: 0,
+    error: '',
+    feedback: '',
+    history: [],
+  };
+}
+
+function normalizeDispatch(raw) {
+  const base = emptyDispatch();
+  if (!raw || typeof raw !== 'object') return base;
+  const dispatch = {
+    ...base,
+    state: RUN_STATES.includes(raw.state) ? raw.state : 'none',
+    trigger: raw.trigger === 'bot' ? 'bot' : 'manual',
+    agentId: toText(raw.agentId),
+    agentName: toText(raw.agentName),
+    projectId: toText(raw.projectId),
+    projectName: toText(raw.projectName),
+    deviceKey: toText(raw.deviceKey),
+    model: toText(raw.model),
+    prompt: toText(raw.prompt),
+    sessionId: toText(raw.sessionId),
+    attempts: Math.max(0, toNumber(raw.attempts, 0)),
+    startedAt: toNumber(raw.startedAt, 0),
+    finishedAt: toNumber(raw.finishedAt, 0),
+    report: toText(raw.report),
+    reportAt: toNumber(raw.reportAt, 0),
+    stopReason: toText(raw.stopReason),
+    durationSeconds: toNumber(raw.durationSeconds, 0),
+    totalTokens: toNumber(raw.totalTokens, 0),
+    error: toText(raw.error),
+    feedback: toText(raw.feedback),
+    history: Array.isArray(raw.history)
+      ? raw.history.filter(entry => entry && typeof entry === 'object')
+        .slice(-20)
+        .map(entry => ({ at: toNumber(entry.at, 0), state: toText(entry.state), note: toText(entry.note) }))
+      : [],
+  };
+  if (!RUN_STATES.includes(dispatch.state)) dispatch.state = 'none';
+  return dispatch;
+}
+
 // ---------------------------------------------------------------- days
 
 export function pad2(value) {
@@ -241,6 +305,7 @@ export function normalizeStore(raw) {
       createdAt: toNumber(item.createdAt, Date.now()),
       carried: Math.max(0, toNumber(item.carried, 0)),
       order: toNumber(item.order, tasks.length * 1024),
+      dispatch: normalizeDispatch(item.dispatch),
     });
   }
   store.tasks = tasks;
@@ -349,6 +414,7 @@ export function addTask(store, input = {}) {
     createdAt,
     carried: 0,
     order: nextOrder(store, day),
+    dispatch: emptyDispatch(),
   };
   store.tasks.push(task);
   return task;
@@ -546,4 +612,222 @@ export function toAgentJson(task, store, today = dayKey()) {
     completedAt: task.doneAt ? new Date(task.doneAt).toISOString() : null,
     carried: task.carried,
   };
+}
+
+// ---------------------------------------------------------------- automated runs
+
+function pushHistory(dispatch, state, note = '') {
+  dispatch.history = [
+    ...(dispatch.history ?? []),
+    { at: Date.now(), state, note: String(note ?? '') },
+  ].slice(-20);
+}
+
+export function updateDispatch(store, taskId, patch = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  task.dispatch = normalizeDispatch({ ...(task.dispatch ?? emptyDispatch()), ...patch });
+  return task.dispatch;
+}
+
+/** Marks a new attempt as running and remembers where it will run. */
+export function startRun(store, taskId, options = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  const previous = normalizeDispatch(task.dispatch);
+  const dispatch = {
+    ...previous,
+    state: 'running',
+    trigger: options.trigger === 'bot' ? 'bot' : 'manual',
+    agentId: toText(options.agentId, previous.agentId),
+    agentName: toText(options.agentName, previous.agentName),
+    projectId: toText(options.projectId, previous.projectId),
+    projectName: toText(options.projectName, previous.projectName),
+    deviceKey: toText(options.deviceKey, previous.deviceKey),
+    model: toText(options.model, previous.model),
+    prompt: toText(options.prompt, previous.prompt),
+    sessionId: '',
+    attempts: previous.attempts + 1,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    report: '',
+    reportAt: 0,
+    stopReason: '',
+    durationSeconds: 0,
+    totalTokens: 0,
+    error: '',
+  };
+  pushHistory(dispatch, 'running', previous.feedback ? `重做：${previous.feedback}` : '');
+  dispatch.feedback = '';
+  task.dispatch = dispatch;
+  return dispatch;
+}
+
+export function attachRunSession(store, taskId, sessionId) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  task.dispatch = normalizeDispatch({ ...(task.dispatch ?? emptyDispatch()), sessionId: toText(sessionId) });
+  return task.dispatch;
+}
+
+/**
+ * Ends the current attempt. A clean turn goes to `review`; a cancelled or failed turn goes to `failed`.
+ * A report the agent submitted before the turn ended is kept.
+ */
+export function finishRun(store, taskId, result = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  const dispatch = normalizeDispatch(task.dispatch);
+  if (dispatch.state !== 'running') return dispatch;
+  const error = toText(result.error).trim();
+  const stopReason = toText(result.stopReason).trim();
+  const failed = !!error || stopReason === 'error' || stopReason === 'auth-required' || stopReason === 'cancelled';
+  dispatch.state = failed ? 'failed' : 'review';
+  dispatch.error = error;
+  dispatch.stopReason = stopReason;
+  dispatch.durationSeconds = toNumber(result.durationSeconds, 0);
+  dispatch.totalTokens = toNumber(result.totalTokens, 0);
+  dispatch.finishedAt = Date.now();
+  if (toText(result.report).trim()) {
+    dispatch.report = toText(result.report);
+    dispatch.reportAt = Date.now();
+  }
+  pushHistory(dispatch, dispatch.state, failed ? error || stopReason : dispatch.report ? '提交报告' : '未提交报告');
+  task.dispatch = dispatch;
+  return dispatch;
+}
+
+/** The agent's `todo_report` call; works while the turn is still running. */
+export function submitReport(store, taskId, report, state = '') {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  const dispatch = normalizeDispatch(task.dispatch);
+  dispatch.report = toText(report);
+  dispatch.reportAt = Date.now();
+  if (state === 'failed') {
+    dispatch.state = 'failed';
+    dispatch.error = dispatch.error || toText(report).split('\n')[0];
+  }
+  pushHistory(dispatch, 'report', state === 'failed' ? '报告标记失败' : '报告');
+  task.dispatch = dispatch;
+  return dispatch;
+}
+
+export function acceptRun(store, taskId, options = {}) {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  const dispatch = normalizeDispatch(task.dispatch);
+  dispatch.state = 'accepted';
+  dispatch.finishedAt = dispatch.finishedAt || Date.now();
+  pushHistory(dispatch, 'accepted', toText(options.note));
+  task.dispatch = dispatch;
+  if (options.complete === true) setTaskDone(store, taskId, true);
+  return dispatch;
+}
+
+/** Sends the task back with feedback; the next startRun keeps the feedback in history. */
+export function rejectRun(store, taskId, feedback = '') {
+  const task = taskById(store, taskId);
+  if (!task) return null;
+  const dispatch = normalizeDispatch(task.dispatch);
+  dispatch.state = 'rework';
+  dispatch.feedback = toText(feedback);
+  pushHistory(dispatch, 'rework', dispatch.feedback);
+  task.dispatch = dispatch;
+  return dispatch;
+}
+
+export function runLabel(task) {
+  const state = task?.dispatch?.state ?? 'none';
+  return {
+    none: null,
+    queued: { text: '等待触发', tone: 'muted' },
+    running: { text: '执行中', tone: 'accent' },
+    review: { text: '待复核', tone: 'warning' },
+    accepted: { text: '已验收', tone: 'success' },
+    rework: { text: '待重做', tone: 'warning' },
+    failed: { text: '执行失败', tone: 'danger' },
+  }[state] ?? null;
+}
+
+export function isRunning(task) {
+  return task?.dispatch?.state === 'running';
+}
+
+export function isWaitingReview(task) {
+  return task?.dispatch?.state === 'review';
+}
+
+// ---------------------------------------------------------------- import planning
+
+/** Plans an import without touching the store: which rows create tasks, which update one. */
+export function planImport(store, items, options = {}) {
+  const autoCreate = options.autoCreate !== false;
+  const planned = [];
+  let created = 0;
+  let updated = 0;
+  for (const item of items) {
+    let project = null;
+    const wanted = String(item.projectName ?? '').trim();
+    if (wanted) {
+      project = store.projects.find(entry => entry.name.toLowerCase() === wanted.toLowerCase())
+        ?? store.projects.find(entry => entry.name.toLowerCase().includes(wanted.toLowerCase()))
+        ?? null;
+    }
+    const projectId = project?.id ?? (wanted && autoCreate ? `new:${wanted}` : store.settings.defaultProjectId);
+    const projectName2 = project?.name ?? (wanted && autoCreate ? wanted : projectOf(store, projectId).name);
+    let existing = item.id ? taskById(store, item.id) : null;
+    if (!existing) {
+      existing = store.tasks.find(task => task.title === item.title && task.day === item.day
+        && (task.projectId === projectId || (String(projectId).startsWith('new:') && projectOf(store, task.projectId).name === projectName2))) ?? null;
+    }
+    if (existing) updated += 1; else created += 1;
+    planned.push({ ...item, projectId, projectName2, existingId: existing?.id ?? '' });
+  }
+  return { created, updated, planned };
+}
+
+/** Applies a plan from planImport; returns what changed. */
+export function applyImport(store, plan) {
+  let created = 0;
+  let updated = 0;
+  for (const item of plan?.planned ?? []) {
+    let projectId = item.projectId;
+    if (String(projectId).startsWith('new:')) {
+      const project = addProject(store, item.projectName2);
+      projectId = project?.id ?? store.settings.defaultProjectId;
+    }
+    const existing = item.existingId ? taskById(store, item.existingId) : null;
+    if (existing) {
+      updateTask(store, existing.id, {
+        title: item.title,
+        notes: item.notes,
+        projectId,
+        day: item.day,
+        due: item.due,
+        priority: item.priority,
+        focus: item.focus,
+      });
+      setTaskDone(store, existing.id, item.done);
+      if (item.carried) existing.carried = item.carried;
+      if (item.createdAt) existing.createdAt = item.createdAt;
+      updated += 1;
+      continue;
+    }
+    const task = addTask(store, {
+      title: item.title,
+      notes: item.notes,
+      projectId,
+      day: item.day,
+      due: item.due,
+      priority: item.priority,
+      focus: item.focus,
+      createdAt: item.createdAt || undefined,
+    });
+    if (!task) continue;
+    if (item.done) setTaskDone(store, task.id, true);
+    if (item.carried) task.carried = item.carried;
+    created += 1;
+  }
+  return { created, updated };
 }
