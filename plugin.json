@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.3.0",
-  "description": "A day-first personal to-do board with dispatch to local/cloud/SSH projects, random assignment from a pool of projects, worktrees and bots, run reports for review, and CSV/Markdown/XLSX/JSON import-export.",
+  "version": "0.4.0",
+  "description": "A day-first personal todo board: quick capture with natural dates, recurring tasks and checklists, manual or automatic runs across a pool of local/cloud/SSH projects and bots, reports for review, plus CSV/Markdown/XLSX/JSON import-export.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -258,6 +258,21 @@
               "label": "协调 Bot（仅标记）"
             }
           }
+        },
+        "mrsealhh.todo.defaultExecution": {
+          "type": "enum",
+          "options": [
+            "auto",
+            "manual"
+          ],
+          "default": "auto",
+          "label": "New tasks: allow autopilot",
+          "localized": {
+            "zh-CN": {
+              "label": "新任务默认允许自动执行",
+              "description": "manual=新建后只有手动 ▶ 才会执行；已有任务可在行菜单或编辑框里单独切换。"
+            }
+          }
         }
       }
     },
@@ -333,6 +348,31 @@
             "focus": {
               "type": "boolean",
               "description": "Mark it as one of today's focus items (max 3)."
+            },
+            "repeat": {
+              "type": "string",
+              "enum": [
+                "daily",
+                "weekdays",
+                "weekly",
+                "monthly"
+              ],
+              "description": "Repeat the task; completing it creates the next occurrence."
+            },
+            "execution": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "manual"
+              ],
+              "description": "Whether autopilot may pick this task up."
+            },
+            "checklist": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Checklist item texts."
             }
           },
           "required": [
@@ -385,6 +425,32 @@
             },
             "done": {
               "type": "boolean"
+            },
+            "repeat": {
+              "type": "string",
+              "enum": [
+                "daily",
+                "weekdays",
+                "weekly",
+                "monthly",
+                ""
+              ],
+              "description": "Set or clear the repeat rule."
+            },
+            "execution": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "manual"
+              ],
+              "description": "manual = only a person can start it."
+            },
+            "checklist": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Replace the checklist texts (all undone)."
             }
           },
           "required": [
@@ -611,7 +677,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：待办可随机分配给本机/云主机/SSH 项目（含分支工作区）里的 Agent，或交给 Bot 领取；执行完回传报告，在待办里复核或打回重做；支持 CSV/Markdown/Excel/JSON 导入导出。"
+      "description": "每天只计划当天的事：一句话快速录入（明天 / #项目 / !重要），支持重复任务、检查项和“自动/仅手动”执行；可把待办随机分配给本机/云主机/SSH 项目或 Bot，执行完回传报告，你复核或打回；支持 CSV/Markdown/Excel/JSON 导入导出。"
     }
   }
 }

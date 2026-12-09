@@ -66,6 +66,15 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 匹配顺序：`id` → `标题 + 计划日期 + 项目`；日期解析在 `parseFlexibleDate`，Excel 序列号也支持。
 - 文件访问靠 `ui.pickFile` / `ui.pickSaveLocation` 的选择授权（`picked` 作用域），**不要**为此申请 `fs.external`。
 
+## 快速录入、重复与检查项（v0.4）
+
+- 自然语言解析只在 `core.js` 的 `parseQuickAdd / parseNaturalDate`，不要在 UI 里另写正则；日期词覆盖 今天/明天/后天/周X/下周X/M-D/M月D日/YYYY-MM-DD。
+- 语法：日期=计划日，`~日期`=截止，`#项目`=项目名，`!重要/!急/!!`=优先级，`*`=焦点；解析后剩余文字是标题，标题为空要让用户重写，不要拿原文兜底。
+- 重复任务：`repeat` ∈ daily/weekdays/weekly/monthly；**完成时才生成下一次**（`setTaskDone` 里 `nextOccurrence`），下一次 `focus=false`、检查项重置、截止日期随计划日平移，`parentTaskId` 指回原任务。
+- 撤销完成时只删除「由它生成且未完成」的下一次（`spawnedTaskId` + `parentTaskId` 双校验），不要误删用户改过的任务。
+- 检查项最多 50 条，纯文本 + done；不自动完成任务。编辑器里就地增删改，保存时过滤空文本。
+- 执行开关：`execution` ∈ auto/manual（默认 auto）。**`autopilotCandidates` 会过滤 manual**；手动 ▶ 不受限制。行菜单/编辑框切换，设置里可改新任务默认值。
+
 ## 数据语义
 
 - `day` = 计划日（哪天做），`due` = 截止日（最晚何时完），**不可合并**。

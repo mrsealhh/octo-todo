@@ -20,6 +20,12 @@ export const RUN_STATES = ['none', 'queued', 'running', 'review', 'accepted', 'r
 /** How a task is matched to one entry of the dispatch pool. */
 export const ASSIGN_STRATEGIES = ['random', 'leastBusy', 'roundRobin', 'manual'];
 
+/** Recurrence of a task; completing it creates the next occurrence. */
+export const REPEAT_MODES = ['daily', 'weekdays', 'weekly', 'monthly'];
+
+/** Whether autopilot may pick this task up, or only a person may start it. */
+export const EXECUTION_MODES = ['manual', 'auto'];
+
 export function emptyDispatch() {
   return {
     state: 'none',
@@ -330,6 +336,11 @@ export function normalizeStore(raw) {
       due: isValidDay(item.due) ? item.due : '',
       priority: [0, 1, 2].includes(toNumber(item.priority, 0)) ? toNumber(item.priority, 0) : 0,
       focus: toBool(item.focus, false),
+      repeat: REPEAT_MODES.includes(item.repeat) ? item.repeat : '',
+      execution: item.execution === 'manual' ? 'manual' : 'auto',
+      checklist: normalizeChecklist(item.checklist),
+      spawnedTaskId: toText(item.spawnedTaskId),
+      parentTaskId: toText(item.parentTaskId),
       done,
       doneAt: done ? toNumber(item.doneAt, 0) : 0,
       createdAt: toNumber(item.createdAt, Date.now()),
@@ -439,6 +450,11 @@ export function addTask(store, input = {}) {
     due: isValidDay(input.due) ? input.due : '',
     priority: [0, 1, 2].includes(toNumber(input.priority, 0)) ? toNumber(input.priority, 0) : 0,
     focus: toBool(input.focus, false),
+    repeat: REPEAT_MODES.includes(input.repeat) ? input.repeat : '',
+    execution: input.execution === 'manual' ? 'manual' : 'auto',
+    checklist: normalizeChecklist(input.checklist),
+    spawnedTaskId: '',
+    parentTaskId: toText(input.parentTaskId),
     done: false,
     doneAt: 0,
     createdAt,
@@ -477,6 +493,9 @@ export function updateTask(store, taskId, patch = {}) {
     task.priority = toNumber(patch.priority, 0);
   }
   if (patch.focus !== undefined) task.focus = toBool(patch.focus, false);
+  if (patch.repeat !== undefined) task.repeat = REPEAT_MODES.includes(patch.repeat) ? patch.repeat : '';
+  if (patch.execution !== undefined) task.execution = patch.execution === 'manual' ? 'manual' : 'auto';
+  if (patch.checklist !== undefined) task.checklist = normalizeChecklist(patch.checklist);
   if (patch.done !== undefined) setTaskDone(store, taskId, toBool(patch.done, false));
   return task;
 }
@@ -487,7 +506,31 @@ export function setTaskDone(store, taskId, done, at = Date.now()) {
   if (task.done === done) return task;
   task.done = done;
   task.doneAt = done ? at : 0;
-  if (!done) task.carried = task.carried; // keep history
+  if (done && task.repeat && !task.spawnedTaskId) {
+    const nextDay = nextOccurrence(task.day || dayKey(), task.repeat);
+    if (nextDay) {
+      const shift = dayDiff(task.day || dayKey(), nextDay);
+      const copy = addTask(store, {
+        title: task.title,
+        notes: task.notes,
+        projectId: task.projectId,
+        day: nextDay,
+        due: task.due ? addDays(task.due, shift) : '',
+        priority: task.priority,
+        focus: false,
+        repeat: task.repeat,
+        execution: task.execution,
+        checklist: (task.checklist ?? []).map(item => ({ ...item, done: false })),
+        parentTaskId: task.id,
+      });
+      if (copy) task.spawnedTaskId = copy.id;
+    }
+  }
+  if (!done && task.spawnedTaskId) {
+    const spawned = taskById(store, task.spawnedTaskId);
+    if (spawned && spawned.parentTaskId === task.id && !spawned.done) deleteTask(store, spawned.id);
+    task.spawnedTaskId = '';
+  }
   return task;
 }
 
@@ -637,6 +680,9 @@ export function toAgentJson(task, store, today = dayKey()) {
     dueState: dueState(task, today).kind,
     priority: PRIORITIES[task.priority]?.id ?? 'normal',
     focus: !!task.focus,
+    repeat: task.repeat || null,
+    execution: task.execution || 'auto',
+    checklist: (task.checklist ?? []).map(item => ({ text: item.text, done: !!item.done })),
     done: !!task.done,
     createdAt: new Date(task.createdAt).toISOString(),
     completedAt: task.doneAt ? new Date(task.doneAt).toISOString() : null,
@@ -1070,7 +1116,8 @@ export function autopilotCandidates(store, today = dayKey()) {
   const tasks = store.tasks.filter(task => !task.done
     && task.day === today
     && task.dispatch?.state !== 'running'
-    && task.dispatch?.state !== 'accepted');
+    && task.dispatch?.state !== 'accepted'
+    && task.execution !== 'manual');
   return tasks.sort((left, right) => {
     if (left.focus !== right.focus) return left.focus ? -1 : 1;
     const dueLeft = left.due || '9999-99-99';
@@ -1099,4 +1146,141 @@ export function poolSummary(store) {
     agents: pool.filter(target => target.kind !== 'bot').length,
     bots: pool.filter(target => target.kind === 'bot').length,
   };
+}
+
+// ---------------------------------------------------------------- recurrence & quick add
+
+function normalizeChecklist(raw) {
+  const list = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') continue;
+    const text = toText(item.text).trim();
+    if (!text) continue;
+    list.push({
+      id: toText(item.id) || `c${list.length + 1}`,
+      text,
+      done: toBool(item.done, false),
+    });
+    if (list.length >= 50) break;
+  }
+  return list;
+}
+
+/** The next planned day for a repeating task. */
+export function nextOccurrence(day, repeat) {
+  const base = isValidDay(day) ? day : dayKey();
+  if (repeat === 'daily') return addDays(base, 1);
+  if (repeat === 'weekdays') {
+    let next = addDays(base, 1);
+    while (weekdayIndex(next) >= 5) next = addDays(next, 1);
+    return next;
+  }
+  if (repeat === 'weekly') return addDays(base, 7);
+  if (repeat === 'monthly') {
+    const date = parseDay(base);
+    if (!date) return '';
+    const nextMonth = new Date(date.getFullYear(), date.getMonth() + 1, 1);
+    const lastDay = new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 0).getDate();
+    return dayKey(new Date(nextMonth.getFullYear(), nextMonth.getMonth(), Math.min(date.getDate(), lastDay)));
+  }
+  return '';
+}
+
+const WEEKDAY_WORDS = { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 };
+
+/** "今天 / 明天 / 周五 / 下周一 / 12-15 / 12月15日 / 2026-12-15" → day key, or ''. */
+export function parseNaturalDate(token, today = dayKey()) {
+  const text = String(token ?? '').trim();
+  if (!text) return '';
+  if (text === '今天' || text === '今日') return today;
+  if (text === '明天' || text === '明日') return addDays(today, 1);
+  if (text === '后天') return addDays(today, 2);
+  if (text === '大后天') return addDays(today, 3);
+  if (text === '昨天') return addDays(today, -1);
+
+  let match = /^(下+)?(?:周|星期)([一二三四五六日天])$/.exec(text);
+  if (match) {
+    const weeks = match[1] ? match[1].length : 0;
+    const target = WEEKDAY_WORDS[match[2]];
+    if (weeks > 0) return addDays(weekStart(today), weeks * 7 + target);
+    return addDays(today, (target - weekdayIndex(today) + 7) % 7);
+  }
+  match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text);
+  if (match) return validDateKey(Number(match[1]), Number(match[2]), Number(match[3]));
+  match = /^(\d{1,2})[-/](\d{1,2})$/.exec(text);
+  if (match) {
+    const date = parseDay(today);
+    const year = date ? date.getFullYear() : new Date().getFullYear();
+    return validDateKey(year, Number(match[1]), Number(match[2]));
+  }
+  match = /^(\d{1,2})月(\d{1,2})日?$/.exec(text);
+  if (match) {
+    const date = parseDay(today);
+    const year = date ? date.getFullYear() : new Date().getFullYear();
+    return validDateKey(year, Number(match[1]), Number(match[2]));
+  }
+  return '';
+}
+
+function validDateKey(year, month, day) {
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return '';
+  return dayKey(date);
+}
+
+/**
+ * Quick capture: "写周报 明天 #工作 !重要 ~12-15 *".
+ * Dates set the planned day (`~` sets the due date), `#name` the project, `!`/`!!` the priority,
+ * `*` marks today's focus. Returns the cleaned title plus what it recognised.
+ */
+export function parseQuickAdd(text, options = {}) {
+  const today = options.today ?? dayKey();
+  const projects = options.projects ?? [];
+  const result = { title: '', day: '', due: '', priority: 0, projectId: '', projectName: '', focus: false };
+  const rest = [];
+  for (const token of String(text ?? '').trim().split(/\s+/)) {
+    if (!token) continue;
+    if (token.startsWith('#') && token.length > 1) {
+      result.projectName = token.slice(1);
+      continue;
+    }
+    if (token === '*') {
+      result.focus = true;
+      continue;
+    }
+    if (/^!+$/.test(token)) {
+      result.priority = Math.max(result.priority, token.length >= 2 ? 2 : 1);
+      continue;
+    }
+    if (token.startsWith('!')) {
+      const value = token.slice(1);
+      if (/^(急|紧急|urgent|high|p0|p1)$/i.test(value)) result.priority = Math.max(result.priority, 2);
+      else if (/^(重|重要|important|medium|p2)$/i.test(value)) result.priority = Math.max(result.priority, 1);
+      else if (/^[012]$/.test(value)) result.priority = Math.max(result.priority, Number(value));
+      else rest.push(token);
+      continue;
+    }
+    if (token.startsWith('~')) {
+      const due = parseNaturalDate(token.slice(1), today);
+      if (due) {
+        result.due = due;
+        continue;
+      }
+    }
+    if (!result.day) {
+      const day = parseNaturalDate(token, today);
+      if (day) {
+        result.day = day;
+        continue;
+      }
+    }
+    rest.push(token);
+  }
+  result.title = rest.join(' ').trim();
+  if (result.projectName) {
+    const project = projects.find(entry => entry.name === result.projectName)
+      ?? projects.find(entry => entry.name.toLowerCase() === result.projectName.toLowerCase());
+    if (project) result.projectId = project.id;
+  }
+  return result;
 }

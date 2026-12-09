@@ -30,8 +30,11 @@ import {
   groupByProject,
   isRunning,
   isWaitingReview,
+  nextOccurrence,
   normalizeStore,
   overdueByDue,
+  parseNaturalDate,
+  parseQuickAdd,
   pickPoolTarget,
   planAssignments,
   planImport,
@@ -641,4 +644,71 @@ test('autopilot candidates are open, unclaimed and on the day', () => {
   assert.deepEqual(candidates.map(task => task.title), ['focus', 'ready']);
   assert.equal(candidates[0].id, focus.id);
   assert.equal(ready.dispatch.state, 'none');
+});
+
+test('recurrence moves to the next working day and clamps months', () => {
+  assert.equal(nextOccurrence('2026-12-09', 'daily'), '2026-12-10');
+  assert.equal(nextOccurrence('2026-12-11', 'weekdays'), '2026-12-14', 'Friday → Monday');
+  assert.equal(nextOccurrence('2026-12-09', 'weekly'), '2026-12-16');
+  assert.equal(nextOccurrence('2026-01-31', 'monthly'), '2026-02-28');
+  assert.equal(nextOccurrence('2026-12-09', ''), '');
+});
+
+test('completing a repeating task creates the next one, undo removes it', () => {
+  const store = createStore();
+  const task = addTask(store, {
+    title: '写日报',
+    day: TODAY,
+    due: addDays(TODAY, 1),
+    repeat: 'daily',
+    focus: true,
+    checklist: [{ text: '写进展', done: true }, { text: '写风险', done: false }],
+  });
+  setTaskDone(store, task.id, true);
+  assert.equal(store.tasks.length, 2);
+  const next = store.tasks.find(entry => entry.parentTaskId === task.id);
+  assert.ok(next, 'a next occurrence exists');
+  assert.equal(next.day, '2026-12-09');
+  assert.equal(next.due, '2026-12-10', 'the deadline shifts with the planned day');
+  assert.equal(next.done, false);
+  assert.equal(next.focus, false);
+  assert.equal(next.repeat, 'daily');
+  assert.equal(next.checklist.every(item => item.done === false), true, 'the checklist resets');
+  assert.equal(task.spawnedTaskId, next.id);
+
+  setTaskDone(store, task.id, false);
+  assert.equal(store.tasks.length, 1, 'undo removes the untouched next occurrence');
+  assert.equal(task.spawnedTaskId, '');
+});
+
+test('natural dates understand weekdays and next week', () => {
+  assert.equal(parseNaturalDate('今天', TODAY), TODAY);
+  assert.equal(parseNaturalDate('明天', TODAY), '2026-12-09');
+  assert.equal(parseNaturalDate('后天', TODAY), '2026-12-10');
+  assert.equal(parseNaturalDate('周五', TODAY), '2026-12-11');
+  assert.equal(parseNaturalDate('下周一', TODAY), '2026-12-14');
+  assert.equal(parseNaturalDate('12-20', TODAY), '2026-12-20');
+  assert.equal(parseNaturalDate('12月20日', TODAY), '2026-12-20');
+  assert.equal(parseNaturalDate('2027-01-02', TODAY), '2027-01-02');
+  assert.equal(parseNaturalDate('随便', TODAY), '');
+});
+
+test('quick add splits title, date, due, priority, project and focus', () => {
+  const store = seeded();
+  const work = projectId(store, '学习');
+  const parsed = parseQuickAdd('读一章 明天 #学习 !重要 ~12-20 *', { today: TODAY, projects: store.projects });
+  assert.equal(parsed.title, '读一章');
+  assert.equal(parsed.day, '2026-12-09');
+  assert.equal(parsed.due, '2026-12-20');
+  assert.equal(parsed.priority, 1);
+  assert.equal(parsed.projectId, work);
+  assert.equal(parsed.focus, true);
+
+  const plain = parseQuickAdd('修个 bug', { today: TODAY, projects: store.projects });
+  assert.equal(plain.title, '修个 bug');
+  assert.equal(plain.day, '');
+  assert.equal(plain.priority, 0);
+  assert.equal(parseQuickAdd('!急 上线', { today: TODAY }).priority, 2);
+  assert.equal(parseQuickAdd('!! 上线', { today: TODAY }).priority, 2);
+  assert.equal(parseQuickAdd('明天', { today: TODAY }).title, '');
 });

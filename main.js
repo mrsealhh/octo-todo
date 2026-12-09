@@ -34,6 +34,7 @@ import {
   isRunning,
   isValidDay,
   normalizeStore,
+  parseQuickAdd,
   pickPoolTarget,
   planAssignments,
   planImport,
@@ -112,6 +113,7 @@ const KEY = {
   autopilotLimit: `${PLUGIN_ID}.autopilotLimit`,
   autopilotStrategy: `${PLUGIN_ID}.autopilotStrategy`,
   coordinatorBot: `${PLUGIN_ID}.coordinatorBot`,
+  defaultExecution: `${PLUGIN_ID}.defaultExecution`,
 };
 
 const CMD = {
@@ -154,6 +156,11 @@ function effectiveDay() {
   return uiState.followToday ? dayKey() : uiState.day;
 }
 
+function defaultExecution() {
+  const value = config.get(KEY.defaultExecution);
+  return value === 'manual' ? 'manual' : 'auto';
+}
+
 function defaultProjectId() {
   const wanted = store.settings.defaultProjectId;
   return store.projects.some(project => project.id === wanted) ? wanted : 'inbox';
@@ -184,6 +191,32 @@ function labeled(label, control) {
     ui.text(label, { variant: 'caption', color: 'muted' }),
     control,
   ]);
+}
+
+function repeatOptions() {
+  return [
+    { value: '', label: t('不重复', 'No repeat') },
+    { value: 'daily', label: t('每天', 'Every day') },
+    { value: 'weekdays', label: t('工作日', 'Weekdays') },
+    { value: 'weekly', label: t('每周', 'Every week') },
+    { value: 'monthly', label: t('每月', 'Every month') },
+  ];
+}
+
+function repeatLabel(value) {
+  return repeatOptions().find(option => option.value === value)?.label ?? '';
+}
+
+function addChecklistItem(draft, text) {
+  const clean = String(text ?? '').trim();
+  if (!clean) return;
+  draft.checklist.push({
+    id: `c${Date.now().toString(36)}${draft.checklist.length}`,
+    text: clean,
+    done: false,
+  });
+  draft.checklistText = '';
+  draft.checklistRev += 1;
 }
 
 function projectDot(color) {
@@ -625,7 +658,10 @@ function composerCard(compact) {
   const projectId = store.projects.some(project => project.id === composer.projectId)
     ? composer.projectId
     : defaultProjectId();
-  const placeholder = t(`添加到「${projectName(projectId)}」，回车创建`, `Add to "${projectName(projectId)}", press Enter`);
+  const placeholder = t(
+    `添加到「${projectName(projectId)}」· 支持 明天 / #项目 / !重要 / ~截止`,
+    `Add to "${projectName(projectId)}" · try tomorrow / #project / !important / ~due`,
+  );
   return ui.column({ gap: 0.45, padding: compact ? 0.85 : 1, radius: 10, background: 'surfaceMuted' }, [
     ui.row({ gap: 0.5, align: 'center' }, [
       ui.icon('lucide:plus', { size: 'sm', color: 'muted' }),
@@ -679,15 +715,34 @@ function composerDueDate() {
 function submitComposer() {
   const text = String(uiState.composer.text ?? '').trim();
   if (!text) return;
-  const task = addTask(store, {
-    title: text,
+  const task = createFromText(text, {
     projectId: uiState.composer.projectId,
     day: effectiveDay(),
     due: composerDueDate(),
   });
+  if (!task) {
+    ui.toast(t('写点什么，例如「写周报 明天 #工作 !重要」', 'Type something like "write report tomorrow #work !important"'), { kind: 'info' });
+    return;
+  }
   uiState.composer.text = '';
   uiState.composer.rev += 1;
   commit({ toast: t(`已添加「${task.title}」`, `Added "${task.title}"`), kind: 'success' });
+}
+
+/** Quick capture: understands "明天 / 周五 / #项目 / !重要 / ~截止日期 / *焦点". */
+function createFromText(text, defaults = {}) {
+  const parsed = parseQuickAdd(text, { today: dayKey(), projects: store.projects });
+  const title = parsed.title || (defaults.fallbackTitle === false ? '' : String(text ?? '').trim());
+  if (!title) return null;
+  return addTask(store, {
+    title,
+    projectId: parsed.projectId || defaults.projectId || defaultProjectId(),
+    day: parsed.day || defaults.day || effectiveDay(),
+    due: parsed.due || defaults.due || '',
+    priority: parsed.priority || 0,
+    focus: parsed.focus === true,
+    execution: defaults.execution || defaultExecution(),
+  });
 }
 
 function filtersRow(compact) {
@@ -802,6 +857,19 @@ function taskRow(task, options = {}) {
   }
   if (task.notes) {
     meta.push(ui.icon('lucide:notebook-pen', { size: 'xs', color: 'muted', tooltip: t('有备注', 'has notes') }));
+  }
+  if (task.repeat) {
+    meta.push(ui.text(repeatLabel(task.repeat), { variant: 'caption', color: 'muted' }));
+  }
+  if (task.checklist?.length) {
+    const checked = task.checklist.filter(item => item.done).length;
+    meta.push(ui.row({ gap: 0.2, align: 'center' }, [
+      ui.icon('lucide:list-checks', { size: 'xs', color: 'muted', tooltip: t('检查项', 'checklist') }),
+      ui.text(`${checked}/${task.checklist.length}`, { variant: 'caption', color: 'muted' }),
+    ]));
+  }
+  if (task.execution === 'manual') {
+    meta.push(ui.text(t('仅手动', 'manual'), { variant: 'caption', color: 'muted' }));
   }
   if (task.dispatch?.assignment?.name && (task.dispatch.state === 'none' || task.dispatch.state === 'queued')) {
     meta.push(ui.text(`→ ${task.dispatch.assignment.name}`, { variant: 'caption', color: 'muted' }));
@@ -952,6 +1020,16 @@ function taskActions(task, done) {
       label: t('按执行池随机分配', 'Assign from the pool'),
       icon: 'lucide:shuffle',
       onSelect: () => openAssignTask(task.id),
+    },
+    done ? null : {
+      label: task.execution === 'manual'
+        ? t('允许自动执行', 'Allow autopilot')
+        : t('改为仅手动', 'Manual only'),
+      icon: 'lucide:workflow',
+      onSelect: () => {
+        updateTask(store, task.id, { execution: task.execution === 'manual' ? 'auto' : 'manual' });
+        commit({ toast: t(task.execution === 'manual' ? '已改为仅手动' : '已允许自动执行', task.execution === 'manual' ? 'Manual only' : 'Autopilot allowed'), kind: 'info' });
+      },
     },
     task.dispatch?.report
       ? { label: t('查看执行报告', 'View run report'), icon: 'lucide:file-text', onSelect: () => openReportDialog(task.id) }
@@ -1257,6 +1335,11 @@ function openEditor(taskId, day, presetProjectId) {
     due: existing?.due ?? '',
     priority: existing?.priority ?? 0,
     focus: !!existing?.focus,
+    repeat: existing?.repeat ?? '',
+    execution: existing?.execution ?? defaultExecution(),
+    checklist: (existing?.checklist ?? []).map(item => ({ ...item })),
+    checklistText: '',
+    checklistRev: 0,
     rev: 0,
     error: '',
   };
@@ -1278,6 +1361,9 @@ function openEditor(taskId, day, presetProjectId) {
         due: draft.due,
         priority: draft.priority,
         focus: draft.focus,
+        repeat: draft.repeat,
+        execution: draft.execution,
+        checklist: draft.checklist.filter(item => item.text.trim()),
       });
       commit({ toast: t('已保存', 'Saved'), kind: 'success' });
     } else {
@@ -1289,6 +1375,9 @@ function openEditor(taskId, day, presetProjectId) {
         due: draft.due,
         priority: draft.priority,
         focus: draft.focus,
+        repeat: draft.repeat,
+        execution: draft.execution,
+        checklist: draft.checklist.filter(item => item.text.trim()),
       });
       if (task) commit({ toast: t(`已添加「${task.title}」`, `Added "${task.title}"`), kind: 'success' });
     }
@@ -1299,7 +1388,7 @@ function openEditor(taskId, day, presetProjectId) {
   void ui.showDialog({
     title: existing ? t('编辑待办', 'Edit task') : t('新建待办', 'New task'),
     size: 'md',
-    render: ({ close, invalidate }) => ui.column({ gap: 1, height: 470, width: 'fill' }, [
+    render: ({ close, invalidate }) => ui.column({ gap: 1, height: 560, width: 'fill' }, [
       ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 1 }, [
         ui.input({
           label: t('标题', 'Title'),
@@ -1332,6 +1421,13 @@ function openEditor(taskId, day, presetProjectId) {
             width: 150,
             onChange: value => { draft.priority = Number(value) || 0; },
           }),
+          ui.select({
+            label: t('重复', 'Repeat'),
+            options: repeatOptions(),
+            value: draft.repeat,
+            width: 150,
+            onChange: value => { draft.repeat = value; },
+          }),
         ]),
         ui.row({ gap: 1, align: 'end', wrap: true }, [
           labeled(t('计划日期', 'Planned for'), ui.datePicker({
@@ -1350,6 +1446,49 @@ function openEditor(taskId, day, presetProjectId) {
             onClick: () => { draft.due = ''; draft.rev += 1; invalidate(); },
           }),
         ]),
+        ui.divider(),
+        ui.text(t('检查项', 'Checklist'), { variant: 'caption', color: 'secondary' }),
+        ...draft.checklist.map((item, index) => ui.row({ key: `check:${item.id}`, gap: 0.4, align: 'center' }, [
+          ui.checkbox({
+            value: item.done === true,
+            onChange: value => { item.done = value === true; },
+          }),
+          ui.input({
+            value: item.text,
+            grow: 1,
+            onChange: value => { item.text = value; },
+          }),
+          ui.iconButton({
+            icon: 'lucide:x',
+            size: 'sm',
+            tooltip: t('删除检查项', 'Remove item'),
+            onClick: () => { draft.checklist.splice(index, 1); invalidate(); },
+          }),
+        ])),
+        ui.row({ gap: 0.4, align: 'center' }, [
+          ui.input({
+            placeholder: t('添加检查项，回车', 'Add a checklist item, press Enter'),
+            value: draft.checklistText,
+            rev: draft.checklistRev,
+            grow: 1,
+            onChange: value => { draft.checklistText = value; },
+            onSubmit: value => {
+              addChecklistItem(draft, value);
+              invalidate();
+            },
+          }),
+          ui.button({
+            label: t('添加', 'Add'),
+            size: 'sm',
+            onClick: () => { addChecklistItem(draft, draft.checklistText); invalidate(); },
+          }),
+        ]),
+        ui.switch({
+          label: t('允许自动执行', 'Allow autopilot to pick it'),
+          description: t('关闭后只有你手动点 ▶ 才会执行；自动执行只处理开启的任务。', 'When off, only your ▶ starts it; autopilot skips it.'),
+          value: draft.execution !== 'manual',
+          onChange: value => { draft.execution = value === true ? 'auto' : 'manual'; },
+        }),
         ui.switch({
           label: t('设为今日焦点', 'Set as today’s focus'),
           description: t(`焦点最多 ${MAX_FOCUS} 项，用于提醒今天最重要的事。`, `Up to ${MAX_FOCUS} focus tasks.`),
@@ -1577,6 +1716,16 @@ function openSettingsDialog() {
           onChange: value => { draft.autopilotStrategy = value; },
         }),
         ui.select({
+          label: t('新任务默认', 'New tasks default to'),
+          options: [
+            { value: 'auto', label: t('允许自动执行', 'Autopilot allowed') },
+            { value: 'manual', label: t('仅手动', 'Manual only') },
+          ],
+          value: draft.defaultExecution,
+          width: 150,
+          onChange: value => { draft.defaultExecution = value; },
+        }),
+        ui.select({
           label: t('协调 Bot', 'Coordinator bot'),
           options: [{ value: '', label: t('不指定', 'None') }, ...botCache.list.map(bot => ({ value: bot.id, label: bot.name }))],
           value: draft.coordinatorBot,
@@ -1673,6 +1822,7 @@ function openSettingsDialog() {
             void config.set(KEY.autopilotLimit, Number(draft.autopilotLimit) || 2);
             void config.set(KEY.autopilotStrategy, draft.autopilotStrategy);
             void config.set(KEY.coordinatorBot, draft.coordinatorBot);
+            void config.set(KEY.defaultExecution, draft.defaultExecution);
             startAutopilotTimer();
             void config.set(KEY.autopilot, draft.autopilot);
             void config.set(KEY.autopilotLimit, draft.autopilotLimit);
@@ -1708,9 +1858,7 @@ async function quickAddDialog() {
     validate: text => (String(text ?? '').trim() ? undefined : t('写点什么', 'Type something')),
   });
   if (value === null || value === undefined) return;
-  const title = String(value).trim();
-  if (!title) return;
-  const task = addTask(store, { title, projectId: defaultProjectId(), day: effectiveDay() });
+  const task = createFromText(String(value), { projectId: defaultProjectId(), day: effectiveDay() });
   if (task) commit({ toast: t(`已添加「${task.title}」`, `Added "${task.title}"`), kind: 'success' });
 }
 
@@ -1775,6 +1923,11 @@ function registerTools() {
         due: isValidDay(args.due) ? args.due : '',
         priority: Number(args.priority) || 0,
         focus: args.focus === true,
+        repeat: args.repeat,
+        execution: args.execution,
+        checklist: Array.isArray(args.checklist)
+          ? args.checklist.map(text => ({ text: String(text), done: false }))
+          : undefined,
       });
       if (!task) return toolError('Could not add the task.');
       commit();
@@ -1802,6 +1955,11 @@ function registerTools() {
       }
       if (args.priority !== undefined) patch.priority = Number(args.priority) || 0;
       if (args.focus !== undefined) patch.focus = args.focus === true;
+      if (args.repeat !== undefined) patch.repeat = String(args.repeat);
+      if (args.execution !== undefined) patch.execution = args.execution === 'manual' ? 'manual' : 'auto';
+      if (Array.isArray(args.checklist)) {
+        patch.checklist = args.checklist.map(text => ({ text: String(text), done: false }));
+      }
       if (args.done !== undefined) patch.done = args.done === true;
       updateTask(store, task.id, patch);
       commit();
