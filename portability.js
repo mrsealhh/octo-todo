@@ -26,6 +26,7 @@ export const COLUMNS = [
   { key: 'focus', title: '今日焦点', labels: ['focus', '焦点', '今日焦点', 'pin'] },
   { key: 'notes', title: '备注', labels: ['notes', '备注', '说明', 'note', 'description'] },
   { key: 'checklist', title: '检查项', labels: ['checklist', '检查项', '清单', 'subtasks'] },
+  { key: 'estimate', title: '预计分钟', labels: ['estimate', '预计', '预计分钟', '耗时', 'minutes'] },
   { key: 'created', title: '创建时间', labels: ['created', '创建时间', '创建于', 'created at', 'createdat'] },
   { key: 'carried', title: '顺延次数', labels: ['carried', '顺延', '顺延次数'] },
   { key: 'run', title: '执行状态', labels: ['run', '执行状态', 'dispatch', '自动化'] },
@@ -179,6 +180,7 @@ export function taskToRow(task, projectName) {
     focus: task.focus ? '是' : '',
     notes: task.notes ?? '',
     checklist: (task.checklist ?? []).map(item => `${item.done ? '[x]' : '[ ]'} ${item.text}`).join(' | '),
+    estimate: task.estimate ? String(task.estimate) : '',
     created: task.createdAt ? new Date(task.createdAt).toISOString().slice(0, 10) : '',
     carried: task.carried ? String(task.carried) : '',
     run: RUN_LABELS[task.dispatch?.state ?? 'none'] ?? '',
@@ -239,9 +241,21 @@ export function rowsToImport(rows, options = {}) {
       notes: String(row.notes ?? ''),
       createdAt: row.created ? (parseFlexibleDate(row.created) ? Date.parse(parseFlexibleDate(row.created)) : 0) : 0,
       carried: Number.isFinite(Number(row.carried)) ? Math.max(0, Number(row.carried)) : 0,
+      estimate: parseEstimateCell(row.estimate),
     });
   });
   return { items, errors };
+}
+
+function parseEstimateCell(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (!text) return 0;
+  let match = /^(\d+(?:\.\d+)?)\s*(m|min|分钟|分)$/.exec(text);
+  if (match) return Math.min(1440, Math.round(Number(match[1])));
+  match = /^(\d+(?:\.\d+)?)\s*(h|hr|小时|时)$/.exec(text);
+  if (match) return Math.min(1440, Math.round(Number(match[1]) * 60));
+  const number = Number(text);
+  return Number.isFinite(number) && number > 0 ? Math.min(1440, Math.round(number)) : 0;
 }
 
 // ---------------------------------------------------------------- CSV

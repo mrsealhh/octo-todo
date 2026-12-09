@@ -14,18 +14,23 @@ import {
   attachRunSession,
   autopilotCandidates,
   busyWorkspaces,
+  capacityState,
+  completeTasks,
   countByProject,
   createdLabel,
   createStore,
   dayDiff,
   dayKey,
   dayStats,
+  dayEstimate,
   deleteProject,
   deleteTask,
+  deleteTasks,
   dueState,
   duplicateTask,
   finishRun,
   formatFullDate,
+  formatMinutes,
   formatMonthDay,
   groupByProject,
   isRunning,
@@ -33,6 +38,7 @@ import {
   nextOccurrence,
   normalizeStore,
   overdueByDue,
+  parseEstimate,
   parseNaturalDate,
   parseQuickAdd,
   pickPoolTarget,
@@ -44,6 +50,7 @@ import {
   rejectRun,
   relativeDayLabel,
   removePoolTarget,
+  removeView,
   reorderTask,
   rollover,
   rolloverCandidates,
@@ -53,8 +60,12 @@ import {
   setProjectColor,
   setTaskDone,
   sortTasks,
+  addView,
+  restoreTasks,
   startRun,
   submitReport,
+  viewMatches,
+  moveTasksToDay,
   summarize,
   taskById,
   tasksOn,
@@ -711,4 +722,65 @@ test('quick add splits title, date, due, priority, project and focus', () => {
   assert.equal(parseQuickAdd('!急 上线', { today: TODAY }).priority, 2);
   assert.equal(parseQuickAdd('!! 上线', { today: TODAY }).priority, 2);
   assert.equal(parseQuickAdd('明天', { today: TODAY }).title, '');
+});
+
+test('estimates parse and format compactly', () => {
+  assert.equal(parseEstimate('45m'), 45);
+  assert.equal(parseEstimate('1.5h'), 90);
+  assert.equal(parseEstimate('90分钟'), 90);
+  assert.equal(parseEstimate('120'), 120);
+  assert.equal(parseEstimate(''), 0);
+  assert.equal(parseEstimate('nope'), 0);
+  assert.equal(formatMinutes(0), '');
+  assert.equal(formatMinutes(45), '45m');
+  assert.equal(formatMinutes(90), '1h30m');
+  assert.equal(formatMinutes(120), '2h');
+  const store = createStore();
+  const a = addTask(store, { title: 'A', day: TODAY, estimate: 60 });
+  addTask(store, { title: 'B', day: TODAY, estimate: 30 });
+  const stats = dayEstimate(store, TODAY);
+  assert.deepEqual(stats, { planned: 90, done: 0, open: 90 });
+  setTaskDone(store, a.id, true);
+  assert.deepEqual(dayEstimate(store, TODAY), { planned: 90, done: 60, open: 30 });
+  const capacity = capacityState(store, TODAY, 60);
+  assert.equal(capacity.over, true);
+  assert.equal(capacity.overBy, 30);
+});
+
+test('quick add recognises a duration token', () => {
+  const parsed = parseQuickAdd('写方案 1.5h 明天', { today: TODAY });
+  assert.equal(parsed.title, '写方案');
+  assert.equal(parsed.estimate, 90);
+  assert.equal(parsed.day, '2026-12-09');
+});
+
+test('batch operations complete, move and delete with undo', () => {
+  const store = createStore();
+  const a = addTask(store, { title: 'A', day: TODAY });
+  const b = addTask(store, { title: 'B', day: TODAY });
+  const c = addTask(store, { title: 'C', day: TODAY });
+  assert.equal(moveTasksToDay(store, [a.id, b.id], '2026-12-10'), 2);
+  assert.equal(taskById(store, a.id).day, '2026-12-10');
+  assert.equal(taskById(store, a.id).carried, 1);
+  assert.equal(completeTasks(store, [a.id, b.id, c.id]), 3);
+  assert.equal(store.tasks.every(task => task.done), true);
+  const snapshots = deleteTasks(store, [a.id, b.id]);
+  assert.equal(store.tasks.length, 1);
+  restoreTasks(store, snapshots);
+  assert.equal(store.tasks.length, 3);
+  assert.equal(taskById(store, a.id).title, 'A');
+});
+
+test('saved views normalize and match the current filter state', () => {
+  const store = createStore();
+  const view = addView(store, { name: '工作焦点', filter: 'open', projectId: 'p1', query: '发布' });
+  assert.ok(view.id);
+  assert.equal(store.settings.views.length, 1);
+  assert.equal(viewMatches(view, { filter: 'open', projectId: 'p1', query: '发布' }), true);
+  assert.equal(viewMatches(view, { filter: 'open', projectId: 'p1', query: '' }), false);
+  assert.equal(removeView(store, view.id), true);
+  assert.equal(store.settings.views.length, 0);
+  const normalized = normalizeStore({ settings: { views: [{ name: 'x', filter: 'nope' }, { name: '' }] } });
+  assert.equal(normalized.settings.views.length, 1);
+  assert.equal(normalized.settings.views[0].filter, 'open');
 });

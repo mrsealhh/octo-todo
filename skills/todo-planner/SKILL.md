@@ -14,7 +14,7 @@ done flag. The built-in project **杂活 (id `inbox`)** is the default home for 
 | Tool | When to use |
 | --- | --- |
 | `todo_list` | Read a day (default today), optional `project`, `query`, `includeDone` |
-| `todo_add` | Capture one item: `title` required; `project`, `day`, `due`, `priority`, `notes`, `focus`, `repeat`, `execution`, `checklist` |
+| `todo_add` | Capture one item: `title` required; `project`, `day`, `due`, `priority`, `notes`, `focus`, `repeat`, `execution`, `checklist`, `estimate` |
 | `todo_update` | Change any field, including `done` |
 | `todo_complete` | Batch-complete with `id` or `ids` |
 | `todo_projects` | Look up project ids/names and the default project before adding |

@@ -651,3 +651,74 @@ test('autopilot dryRun plans without assigning or launching', async () => {
   assert.ok(board.includes('A'));
   assert.ok(!board.some(text => String(text).includes('repo-a')), 'a dry run leaves the task unassigned');
 });
+
+test('estimates show on the row and against the daily capacity', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  const added = payload(await tool('add').execute({ title: '写方案', estimate: 90 }));
+  assert.equal(added.task.estimateMinutes, 90);
+
+  const board = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(board.includes('1h30m'), board.join('|'));
+  assert.ok(board.some(text => String(text).includes('预计 1h30m / 4h')), board.join('|'));
+});
+
+test('multi-select can complete a batch', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  await tool('add').execute({ title: 'A' });
+  await tool('add').execute({ title: 'B' });
+
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  const selectMode = findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '多选');
+  assert.ok(selectMode, 'the header has a multi-select toggle');
+  await selectMode.p.onClick();
+
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  const checkboxes = [];
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (node.t === 'Row' && String(node.p?.tooltip) === '选择' && typeof node.p?.onClick === 'function') checkboxes.push(node);
+    for (const child of node.c ?? []) walk(child);
+  };
+  walk(tree);
+  assert.equal(checkboxes.length, 2);
+  await checkboxes[0].p.onClick();
+  await checkboxes[1].p.onClick();
+
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  const complete = findButton(tree, label => label === '完成');
+  assert.ok(complete, 'the selection bar offers batch complete');
+  await complete.p.onClick();
+
+  const after = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(after.includes('已完成'));
+  assert.equal(host.calls.status.at(-1).state.text, '今天已清空');
+});
+
+test('saved filters can be created from the current filter', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  await tool('add').execute({ title: 'A' });
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  const viewsButton = findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '保存的筛选');
+  assert.ok(viewsButton);
+  await viewsButton.p.onClick();
+
+  let dialog = host.calls.dialogTree;
+  const input = findNode(dialog, node => node.t === 'Input' && String(node.p?.placeholder).includes('起个名字'));
+  assert.ok(input);
+  await input.p.onChange('工作视图');
+
+  dialog = host.calls.dialogTree;
+  const save = findButton(dialog, label => label === '保存当前');
+  assert.ok(save);
+  await save.p.onClick();
+
+  dialog = host.calls.dialogTree;
+  assert.ok(texts(dialog).includes('工作视图'), texts(dialog).join('|'));
+});

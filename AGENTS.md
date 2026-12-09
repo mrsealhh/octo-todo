@@ -57,6 +57,16 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 运行配置在 manifest：`autopilot` / `autopilotLimit` / `autopilotStrategy` / `coordinatorBot`；设置对话框写 config 与 store 两处。
 - `bots.list()` 需要 `"bots": "read"`；失败要吞掉（返回空列表），不能阻塞面板。
 
+## 批量、视图与容量（v0.5）
+
+- 批量操作只在勾选模式下出现：`uiState.selectMode` + `uiState.selected`（任务 id 数组）。全选用 `selectedVisibleIds()`，只选当前可见且未完成的。
+- 完成/顺延/删除一律走 `core.js` 的 `completeTasks / moveTasksToDay / deleteTasks`；删除后把 `snapshots` 放进 toast 撤销，用 `restoreTasks` 还原（按原 index 插回）。
+- 批量分配复用 `openAutoAssignDialog(ids)`，不要再写一套分配逻辑。
+- 视图存 `store.settings.views`（`addView / removeView / viewMatches`），只捕获 `filter / projectId / query`；应用的唯一实现是 `openViewsDialog` 的「应用」，不要复制到别处。
+- 预计工时：`task.estimate` 分钟，`0 = 未填`，范围 0–1440；解析用 `parseEstimate`（`45m` / `1.5h` / `90分钟`），展示用 `formatMinutes`（`1h30m`）。
+- 容量：`store.settings.capacityMinutes`（默认 240），比较逻辑只在 `capacityState()`；超出用 warning 色，不要自己算百分比。
+- 快速录入里带单位的时长 token（`1.5h`）算工时，纯数字留给日期/标题，别抢。
+
 ## 导入导出
 
 - 列定义只在 `portability.js` 的 `COLUMNS` 里改；`taskToRow` 与 `headerRow` 自动跟随，测试会校验键顺序。

@@ -11,8 +11,11 @@ import {
   PROJECT_COLORS,
   acceptRun,
   addDays,
+  capacityState,
+  completeTasks,
   addPoolTarget,
   addProject,
+  addView,
   addTask,
   applyAssignments,
   applyImport,
@@ -21,19 +24,23 @@ import {
   autopilotCandidates,
   createdLabel,
   createStore,
+  dayEstimate,
   dayKey,
   dayNumber,
   dayStats,
+  deleteTasks,
   deleteProject,
   deleteTask,
   dueState,
   duplicateTask,
   finishRun,
   formatFullDate,
+  formatMinutes,
   groupByProject,
   isRunning,
   isValidDay,
   normalizeStore,
+  parseEstimate,
   parseQuickAdd,
   pickPoolTarget,
   planAssignments,
@@ -43,10 +50,12 @@ import {
   rejectRun,
   relativeDayLabel,
   removePoolTarget,
+  removeView,
   renameProject,
   reorderTask,
   rollover,
   rolloverCandidates,
+  restoreTasks,
   runLabel,
   runningTaskCount,
   setDefaultProject,
@@ -55,6 +64,8 @@ import {
   startRun,
   submitReport,
   summarize,
+  moveTasksToDay,
+  viewMatches,
   taskById,
   tasksOn,
   toAgentJson,
@@ -145,6 +156,8 @@ const uiState = {
   project: 'all',
   query: '',
   showDone: true,
+  selectMode: false,
+  selected: [],
   composer: { text: '', projectId: '', due: '', rev: 0 },
 };
 
@@ -190,6 +203,123 @@ function labeled(label, control) {
   return ui.column({ gap: 0.2 }, [
     ui.text(label, { variant: 'caption', color: 'muted' }),
     control,
+  ]);
+}
+
+function toggleSelect(taskId) {
+  const selected = uiState.selected;
+  const index = selected.indexOf(taskId);
+  if (index >= 0) selected.splice(index, 1);
+  else selected.push(taskId);
+  refreshSurfaces();
+}
+
+function selectedVisibleIds() {
+  const { groups, doneTasks } = currentGroups();
+  return [...groups.flatMap(group => group.tasks), ...doneTasks]
+    .filter(task => !task.done)
+    .map(task => task.id);
+}
+
+function clearSelection() {
+  uiState.selected = [];
+  refreshSurfaces();
+}
+
+function exitSelectMode() {
+  uiState.selectMode = false;
+  uiState.selected = [];
+  refreshSurfaces();
+}
+
+function selectionBar() {
+  if (!uiState.selectMode) return null;
+  const count = uiState.selected.length;
+  const visible = selectedVisibleIds();
+  return ui.row({
+    gap: 0.5,
+    align: 'center',
+    wrap: true,
+    padding: [0.55, 0.75],
+    radius: 10,
+    background: 'surfaceMuted',
+    border: 'accent',
+  }, [
+    ui.icon('lucide:check-check', { size: 'sm', color: 'accent' }),
+    ui.text(count ? t(`已选 ${count} 项`, `${count} selected`) : t('勾选要批量处理的待办', 'Select tasks to batch them'), {
+      variant: 'caption',
+      color: 'secondary',
+      grow: 1,
+    }),
+    ui.button({
+      label: t('全选', 'Select all'),
+      size: 'sm',
+      variant: 'ghost',
+      disabled: visible.length === 0,
+      onClick: () => {
+        uiState.selected = visible.slice(0, 200);
+        refreshSurfaces();
+      },
+    }),
+    ui.button({
+      label: t('完成', 'Complete'),
+      size: 'sm',
+      disabled: count === 0,
+      onClick: () => {
+        const done = completeTasks(store, [...uiState.selected]);
+        uiState.selected = [];
+        commit({ toast: t(`已完成 ${done} 项`, `Completed ${done}`), kind: 'success' });
+      },
+    }),
+    ui.button({
+      label: t('明天', 'Tomorrow'),
+      size: 'sm',
+      icon: 'lucide:sunrise',
+      disabled: count === 0,
+      onClick: () => {
+        const moved = moveTasksToDay(store, [...uiState.selected], addDays(dayKey(), 1));
+        uiState.selected = [];
+        commit({ toast: t(`已顺延 ${moved} 项到明天`, `Moved ${moved} to tomorrow`), kind: 'info' });
+      },
+    }),
+    ui.button({
+      label: t('分配', 'Assign'),
+      size: 'sm',
+      icon: 'lucide:shuffle',
+      disabled: count === 0,
+      onClick: () => {
+        const ids = [...uiState.selected];
+        uiState.selected = [];
+        refreshSurfaces();
+        void openAutoAssignDialog(ids);
+      },
+    }),
+    ui.button({
+      label: t('删除', 'Delete'),
+      size: 'sm',
+      variant: 'ghost',
+      icon: 'lucide:trash-2',
+      disabled: count === 0,
+      onClick: async () => {
+        const ids = [...uiState.selected];
+        const ok = await ui.confirm({
+          title: t('删除选中', 'Delete selected'),
+          message: t(`会删除 ${ids.length} 项待办。`, `This deletes ${ids.length} task(s).`),
+          confirmLabel: t('删除', 'Delete'),
+          danger: true,
+        });
+        if (!ok) return;
+        const snapshots = deleteTasks(store, ids);
+        uiState.selected = [];
+        saveSoon();
+        refreshSurfaces();
+        ui.toast(t(`已删除 ${snapshots.length} 项`, `Deleted ${snapshots.length}`), {
+          kind: 'info',
+          actions: [{ label: t('撤销', 'Undo'), onClick: () => { restoreTasks(store, snapshots); commit(); } }],
+        });
+      },
+    }),
+    ui.iconButton({ icon: 'lucide:x', size: 'sm', tooltip: t('退出多选', 'Exit selection'), onClick: () => exitSelectMode() }),
   ]);
 }
 
@@ -274,6 +404,109 @@ function readSettings() {
   if (ASSIGN_STRATEGIES.includes(strategy) && strategy !== 'manual') store.settings.autopilot.strategy = strategy;
 
   readDispatchDefaults();
+}
+
+function openViewsDialog() {
+  let name = '';
+  let rev = 0;
+  void ui.showDialog({
+    title: t('保存的筛选', 'Saved filters'),
+    size: 'sm',
+    render: ({ close, invalidate }) => {
+      const views = store.settings.views ?? [];
+      const projectLabel = value => value === 'all' ? t('全部项目', 'All projects') : projectName(value);
+      const filterLabel = value => ({ open: t('待办', 'Open'), all: t('全部', 'All'), done: t('完成', 'Done') }[value] ?? value);
+      return ui.column({ gap: 0.9, height: 460, width: 'fill' }, [
+        ui.row({ gap: 0.5, align: 'center' }, [
+          ui.icon('lucide:list-filter', { size: 'sm', color: 'accent' }),
+          ui.text(t('保存的筛选', 'Saved filters'), { variant: 'heading', grow: 1 }),
+          ui.text(`${views.length}`, { variant: 'caption', color: 'muted' }),
+        ]),
+        ui.text(
+          t('把当前的筛选（状态 / 项目 / 搜索）存成一个视图，下次一键切回。',
+            'Store the current filter (state, project, search) as a view and switch back in one click.'),
+          { variant: 'caption', color: 'muted' },
+        ),
+        ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.3 }, views.length
+          ? views.map(view => ui.column({
+            key: `view:${view.id}`,
+            gap: 0.15,
+            padding: [0.45, 0.55],
+            radius: 8,
+            background: viewMatches(view, uiState) ? 'surfaceMuted' : undefined,
+          }, [
+            ui.row({ gap: 0.4, align: 'center' }, [
+              ui.text(view.name, { variant: 'body', grow: 1, truncate: true }),
+              ui.button({
+                label: t('应用', 'Apply'),
+                size: 'sm',
+                onClick: () => {
+                  uiState.filter = view.filter;
+                  uiState.project = view.projectId;
+                  uiState.query = view.query;
+                  refreshSurfaces();
+                  close(true);
+                },
+              }),
+              ui.iconButton({
+                icon: 'lucide:trash-2',
+                size: 'sm',
+                tooltip: t('删除视图', 'Delete view'),
+                onClick: () => { removeView(store, view.id); commit(); invalidate(); },
+              }),
+            ]),
+            ui.text(
+              [filterLabel(view.filter), projectLabel(view.projectId), view.query ? `“${view.query}”` : ''].filter(Boolean).join(' · '),
+              { variant: 'caption', color: 'muted', truncate: true },
+            ),
+          ]))
+          : [ui.text(t('还没有保存的视图。', 'No saved views yet.'), { variant: 'caption', color: 'muted' })])),
+        ui.divider(),
+        ui.row({ gap: 0.5, align: 'center' }, [
+          ui.input({
+            placeholder: t('给当前筛选起个名字', 'Name the current filter'),
+            value: name,
+            rev,
+            grow: 1,
+            onChange: value => { name = value; invalidate(); },
+            onSubmit: value => { name = value; save(); },
+          }),
+          ui.button({
+            label: t('保存当前', 'Save current'),
+            size: 'sm',
+            variant: 'primary',
+            icon: 'lucide:save',
+            disabled: !String(name ?? '').trim(),
+            onClick: () => save(),
+          }),
+        ]),
+        ui.row({ gap: 0.5, align: 'center' }, [
+          ui.text(t(`当前：${filterLabel(uiState.filter)} · ${projectLabel(uiState.project)}${uiState.query ? ` · ${uiState.query}` : ''}`,
+            `Now: ${filterLabel(uiState.filter)} · ${projectLabel(uiState.project)}${uiState.query ? ` · ${uiState.query}` : ''}`), {
+            variant: 'caption',
+            color: 'muted',
+            grow: 1,
+          }),
+          ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(undefined) }),
+        ]),
+      ]);
+
+      function save() {
+        const clean = String(name ?? '').trim();
+        if (!clean) return;
+        addView(store, {
+          name: clean,
+          filter: uiState.filter,
+          projectId: uiState.project,
+          query: uiState.query,
+        });
+        name = '';
+        rev += 1;
+        commit({ toast: t(`已保存视图「${clean}」`, `Saved view "${clean}"`), kind: 'success' });
+        invalidate();
+      }
+    },
+  });
 }
 
 // ---------------------------------------------------------------- board data
@@ -503,6 +736,7 @@ function renderBoard(viewCtx) {
     rolloverBanner(day, today),
     composerCard(compact),
     filtersRow(compact),
+    selectionBar(),
     groups.length === 0 && doneTasks.length === 0
       ? emptyBoard(day)
       : ui.column({ gap: compact ? 1 : 1.3 }, groups.map(group => groupBlock(group, compact))),
@@ -549,10 +783,28 @@ function boardHeader(day, today, stats, compact) {
       }),
       isToday ? null : ui.button({ label: t('回今天', 'Today'), variant: 'ghost', size: 'sm', onClick: () => goToday() }),
       ui.iconButton({
+        icon: 'lucide:check-check',
+        size: 'sm',
+        tooltip: uiState.selectMode ? t('退出多选', 'Exit selection') : t('多选', 'Select tasks'),
+        onClick: () => {
+          if (uiState.selectMode) exitSelectMode();
+          else { uiState.selectMode = true; uiState.selected = []; refreshSurfaces(); }
+        },
+      }),
+      ui.iconButton({
         icon: 'lucide:shuffle',
         size: 'sm',
         tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
         onClick: () => void openAutoAssignDialog(),
+      }),
+      ui.iconButton({
+        icon: 'lucide:check-check',
+        size: 'sm',
+        tooltip: uiState.selectMode ? t('退出多选', 'Exit selection') : t('多选', 'Select tasks'),
+        onClick: () => {
+          if (uiState.selectMode) exitSelectMode();
+          else { uiState.selectMode = true; uiState.selected = []; refreshSurfaces(); }
+        },
       }),
       ui.iconButton({
         icon: 'lucide:shuffle',
@@ -614,18 +866,33 @@ function statsRow(stats, compact) {
   const done = stats.done;
   const total = stats.total;
   const pct = Math.round((done / total) * 100);
-  return ui.row({ gap: 0.75, align: 'center' }, [
-    ui.progress({
-      max: total,
-      value: done,
-      height: 4,
-      level: done === total ? 'success' : 'accent',
-      grow: 1,
-    }),
-    ui.text(compact ? `${done}/${total}` : t(`${done}/${total} 完成 · ${pct}%`, `${done}/${total} · ${pct}%`), {
-      variant: 'caption',
-      color: 'muted',
-    }),
+  const capacity = capacityState(store, effectiveDay(), store.settings.capacityMinutes);
+  const capacityText = capacity.planned
+    ? t(
+      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : ''}`,
+      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : ''}`,
+    )
+    : '';
+  return ui.column({ gap: 0.35 }, [
+    ui.row({ gap: 0.75, align: 'center' }, [
+      ui.progress({
+        max: total,
+        value: done,
+        height: 4,
+        level: done === total ? 'success' : 'accent',
+        grow: 1,
+      }),
+      ui.text(compact ? `${done}/${total}` : t(`${done}/${total} 完成 · ${pct}%`, `${done}/${total} · ${pct}%`), {
+        variant: 'caption',
+        color: 'muted',
+      }),
+    ]),
+    capacityText
+      ? ui.row({ gap: 0.35, align: 'center' }, [
+        ui.icon('lucide:clock-3', { size: 'xs', color: capacity.over ? 'warning' : 'muted' }),
+        ui.text(capacityText, { variant: 'caption', color: capacity.over ? 'warning' : 'muted' }),
+      ])
+      : null,
   ]);
 }
 
@@ -741,6 +1008,7 @@ function createFromText(text, defaults = {}) {
     due: parsed.due || defaults.due || '',
     priority: parsed.priority || 0,
     focus: parsed.focus === true,
+    estimate: parsed.estimate || defaults.estimate || 0,
     execution: defaults.execution || defaultExecution(),
   });
 }
@@ -794,6 +1062,12 @@ function filtersRow(compact) {
       width: 150,
       onChange: value => { uiState.query = value; refreshSurfaces(); },
     }),
+    ui.iconButton({
+      icon: 'lucide:list-filter',
+      size: 'sm',
+      tooltip: t('保存的筛选', 'Saved filters'),
+      onClick: () => openViewsDialog(),
+    }),
   ]);
 }
 
@@ -840,6 +1114,8 @@ function taskRow(task, options = {}) {
   const due = dueState(task, today);
   const done = task.done;
   const run = runLabel(task);
+  const selecting = uiState.selectMode;
+  const selected = selecting && uiState.selected.includes(task.id);
 
   const meta = [];
   if (!options.grouped) {
@@ -860,6 +1136,9 @@ function taskRow(task, options = {}) {
   }
   if (task.repeat) {
     meta.push(ui.text(repeatLabel(task.repeat), { variant: 'caption', color: 'muted' }));
+  }
+  if (task.estimate) {
+    meta.push(ui.text(formatMinutes(task.estimate), { variant: 'caption', color: 'muted' }));
   }
   if (task.checklist?.length) {
     const checked = task.checklist.filter(item => item.done).length;
@@ -892,18 +1171,25 @@ function taskRow(task, options = {}) {
       ui.row({
         padding: 0.25,
         radius: 999,
-        tooltip: done ? t('标记未完成', 'Mark as open') : t('完成', 'Complete'),
-        onClick: () => toggleTask(task.id),
+        tooltip: selecting
+          ? (selected ? t('取消选择', 'Deselect') : t('选择', 'Select'))
+          : (done ? t('标记未完成', 'Mark as open') : t('完成', 'Complete')),
+        onClick: () => (selecting ? toggleSelect(task.id) : toggleTask(task.id)),
       }, [
-        ui.icon(done ? 'lucide:check-circle-2' : 'lucide:circle', {
-          size: 'sm',
-          color: done ? 'success' : 'muted',
-        }),
+        selecting
+          ? ui.icon(selected ? 'lucide:check' : 'lucide:square', {
+            size: 'sm',
+            color: selected ? 'accent' : 'muted',
+          })
+          : ui.icon(done ? 'lucide:check-circle-2' : 'lucide:circle', {
+            size: 'sm',
+            color: done ? 'success' : 'muted',
+          }),
       ]),
       ui.column({
         gap: 0.15,
         grow: 1,
-        onClick: () => openEditor(task.id, task.day),
+        onClick: () => (selecting ? toggleSelect(task.id) : openEditor(task.id, task.day)),
         tooltip: task.notes ? task.notes : '',
       }, [
         ui.row({ gap: 0.4, align: 'center' }, [
@@ -1338,6 +1624,7 @@ function openEditor(taskId, day, presetProjectId) {
     repeat: existing?.repeat ?? '',
     execution: existing?.execution ?? defaultExecution(),
     checklist: (existing?.checklist ?? []).map(item => ({ ...item })),
+    estimate: existing?.estimate ?? 0,
     checklistText: '',
     checklistRev: 0,
     rev: 0,
@@ -1363,6 +1650,7 @@ function openEditor(taskId, day, presetProjectId) {
         focus: draft.focus,
         repeat: draft.repeat,
         execution: draft.execution,
+        estimate: draft.estimate,
         checklist: draft.checklist.filter(item => item.text.trim()),
       });
       commit({ toast: t('已保存', 'Saved'), kind: 'success' });
@@ -1377,6 +1665,7 @@ function openEditor(taskId, day, presetProjectId) {
         focus: draft.focus,
         repeat: draft.repeat,
         execution: draft.execution,
+        estimate: draft.estimate,
         checklist: draft.checklist.filter(item => item.text.trim()),
       });
       if (task) commit({ toast: t(`已添加「${task.title}」`, `Added "${task.title}"`), kind: 'success' });
@@ -1427,6 +1716,15 @@ function openEditor(taskId, day, presetProjectId) {
             value: draft.repeat,
             width: 150,
             onChange: value => { draft.repeat = value; },
+          }),
+          ui.numberField({
+            label: t('预计分钟', 'Estimate (min)'),
+            value: draft.estimate,
+            min: 0,
+            max: 1440,
+            step: 15,
+            width: 140,
+            onChange: value => { draft.estimate = Number(value) || 0; },
           }),
         ]),
         ui.row({ gap: 1, align: 'end', wrap: true }, [
@@ -1715,6 +2013,15 @@ function openSettingsDialog() {
           width: 150,
           onChange: value => { draft.autopilotStrategy = value; },
         }),
+        ui.numberField({
+          label: t('每日容量（分钟）', 'Daily capacity (minutes)'),
+          value: Number(draft.capacityMinutes) || 0,
+          min: 0,
+          max: 1440,
+          step: 30,
+          width: 150,
+          onChange: value => { draft.capacityMinutes = String(Number(value) || 0); },
+        }),
         ui.select({
           label: t('新任务默认', 'New tasks default to'),
           options: [
@@ -1810,6 +2117,7 @@ function openSettingsDialog() {
             store.settings.autopilot.mode = draft.autopilotMode;
             store.settings.autopilot.limit = Number(draft.autopilotLimit) || 2;
             store.settings.autopilot.strategy = draft.autopilotStrategy;
+            store.settings.capacityMinutes = Number(draft.capacityMinutes) || 0;
             coordinatorBot = draft.coordinatorBot;
             setDefaultProject(store, draft.defaultProjectId);
             uiState.composer.projectId = draft.defaultProjectId;
@@ -1928,6 +2236,7 @@ function registerTools() {
         checklist: Array.isArray(args.checklist)
           ? args.checklist.map(text => ({ text: String(text), done: false }))
           : undefined,
+        estimate: args.estimate !== undefined ? parseEstimate(args.estimate) : undefined,
       });
       if (!task) return toolError('Could not add the task.');
       commit();
@@ -1960,6 +2269,7 @@ function registerTools() {
       if (Array.isArray(args.checklist)) {
         patch.checklist = args.checklist.map(text => ({ text: String(text), done: false }));
       }
+      if (args.estimate !== undefined) patch.estimate = parseEstimate(args.estimate);
       if (args.done !== undefined) patch.done = args.done === true;
       updateTask(store, task.id, patch);
       commit();

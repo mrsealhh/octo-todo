@@ -246,6 +246,8 @@ export function createStore() {
       pool: [],
       assignCursor: 0,
       autopilot: { mode: 'off', limit: 2, strategy: 'random' },
+      capacityMinutes: 240,
+      views: [],
     },
   };
 }
@@ -309,6 +311,8 @@ export function normalizeStore(raw) {
       limit: Math.max(1, Math.min(10, toNumber(settings.autopilot?.limit, 2))),
       strategy: ASSIGN_STRATEGIES.includes(settings.autopilot?.strategy) ? settings.autopilot.strategy : 'random',
     },
+    capacityMinutes: Math.max(0, Math.min(1440, toNumber(settings.capacityMinutes, 240))),
+    views: normalizeViews(settings.views),
   };
 
   const today = dayKey();
@@ -339,6 +343,7 @@ export function normalizeStore(raw) {
       repeat: REPEAT_MODES.includes(item.repeat) ? item.repeat : '',
       execution: item.execution === 'manual' ? 'manual' : 'auto',
       checklist: normalizeChecklist(item.checklist),
+      estimate: clampEstimate(item.estimate),
       spawnedTaskId: toText(item.spawnedTaskId),
       parentTaskId: toText(item.parentTaskId),
       done,
@@ -453,6 +458,7 @@ export function addTask(store, input = {}) {
     repeat: REPEAT_MODES.includes(input.repeat) ? input.repeat : '',
     execution: input.execution === 'manual' ? 'manual' : 'auto',
     checklist: normalizeChecklist(input.checklist),
+    estimate: clampEstimate(input.estimate),
     spawnedTaskId: '',
     parentTaskId: toText(input.parentTaskId),
     done: false,
@@ -496,6 +502,7 @@ export function updateTask(store, taskId, patch = {}) {
   if (patch.repeat !== undefined) task.repeat = REPEAT_MODES.includes(patch.repeat) ? patch.repeat : '';
   if (patch.execution !== undefined) task.execution = patch.execution === 'manual' ? 'manual' : 'auto';
   if (patch.checklist !== undefined) task.checklist = normalizeChecklist(patch.checklist);
+  if (patch.estimate !== undefined) task.estimate = clampEstimate(patch.estimate);
   if (patch.done !== undefined) setTaskDone(store, taskId, toBool(patch.done, false));
   return task;
 }
@@ -520,6 +527,7 @@ export function setTaskDone(store, taskId, done, at = Date.now()) {
         focus: false,
         repeat: task.repeat,
         execution: task.execution,
+        estimate: task.estimate,
         checklist: (task.checklist ?? []).map(item => ({ ...item, done: false })),
         parentTaskId: task.id,
       });
@@ -683,6 +691,7 @@ export function toAgentJson(task, store, today = dayKey()) {
     repeat: task.repeat || null,
     execution: task.execution || 'auto',
     checklist: (task.checklist ?? []).map(item => ({ text: item.text, done: !!item.done })),
+    estimateMinutes: task.estimate || 0,
     done: !!task.done,
     createdAt: new Date(task.createdAt).toISOString(),
     completedAt: task.doneAt ? new Date(task.doneAt).toISOString() : null,
@@ -885,6 +894,7 @@ export function applyImport(store, plan) {
         due: item.due,
         priority: item.priority,
         focus: item.focus,
+        estimate: item.estimate,
       });
       setTaskDone(store, existing.id, item.done);
       if (item.carried) existing.carried = item.carried;
@@ -1236,7 +1246,7 @@ function validDateKey(year, month, day) {
 export function parseQuickAdd(text, options = {}) {
   const today = options.today ?? dayKey();
   const projects = options.projects ?? [];
-  const result = { title: '', day: '', due: '', priority: 0, projectId: '', projectName: '', focus: false };
+  const result = { title: '', day: '', due: '', priority: 0, projectId: '', projectName: '', focus: false, estimate: 0 };
   const rest = [];
   for (const token of String(text ?? '').trim().split(/\s+/)) {
     if (!token) continue;
@@ -1267,6 +1277,13 @@ export function parseQuickAdd(text, options = {}) {
         continue;
       }
     }
+    if (!result.estimate && /^\d+(?:\.\d+)?(?:m|min|h|hr|分钟|小时)$/i.test(token)) {
+      const minutes = parseEstimate(token);
+      if (minutes) {
+        result.estimate = minutes;
+        continue;
+      }
+    }
     if (!result.day) {
       const day = parseNaturalDate(token, today);
       if (day) {
@@ -1283,4 +1300,148 @@ export function parseQuickAdd(text, options = {}) {
     if (project) result.projectId = project.id;
   }
   return result;
+}
+
+// ---------------------------------------------------------------- estimates, capacity, views
+
+function clampEstimate(value) {
+  const minutes = Math.round(toNumber(value, 0));
+  if (!Number.isFinite(minutes) || minutes <= 0) return 0;
+  return Math.min(1440, minutes);
+}
+
+/** "45" / "45m" / "1h" / "1.5h" / "90分钟" → minutes; '' / garbage → 0. */
+export function parseEstimate(value) {
+  if (typeof value === 'number') return clampEstimate(value);
+  const text = String(value ?? '').trim().toLowerCase();
+  if (!text) return 0;
+  let match = /^(\d+(?:\.\d+)?)\s*(m|min|mins|分钟|分)$/.exec(text);
+  if (match) return clampEstimate(Number(match[1]));
+  match = /^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|小时|时)$/.exec(text);
+  if (match) return clampEstimate(Number(match[1]) * 60);
+  match = /^(\d+(?:\.\d+)?)$/.exec(text);
+  if (match) return clampEstimate(Number(match[1]));
+  return 0;
+}
+
+/** Compact duration: 0 → "", 45 → "45m", 90 → "1h30m", 120 → "2h". */
+export function formatMinutes(minutes) {
+  const total = Math.max(0, Math.round(Number(minutes) || 0));
+  if (!total) return '';
+  const hours = Math.floor(total / 60);
+  const rest = total % 60;
+  if (!hours) return `${rest}m`;
+  return rest ? `${hours}h${rest}m` : `${hours}h`;
+}
+
+export function dayEstimate(store, day) {
+  let planned = 0;
+  let done = 0;
+  for (const task of store.tasks) {
+    if (task.day !== day) continue;
+    const minutes = Math.max(0, task.estimate || 0);
+    planned += minutes;
+    if (task.done) done += minutes;
+  }
+  return { planned, done, open: Math.max(0, planned - done) };
+}
+
+/** How the planned minutes compare with the configured capacity. */
+export function capacityState(store, day, capacityMinutes = store.settings.capacityMinutes) {
+  const estimate = dayEstimate(store, day);
+  const capacity = Math.max(0, Number(capacityMinutes) || 0);
+  const ratio = capacity > 0 ? estimate.planned / capacity : 0;
+  return {
+    ...estimate,
+    capacity,
+    ratio,
+    over: capacity > 0 && estimate.planned > capacity,
+    overBy: capacity > 0 ? Math.max(0, estimate.planned - capacity) : 0,
+  };
+}
+
+export function completeTasks(store, taskIds) {
+  let count = 0;
+  for (const id of taskIds ?? []) {
+    const task = taskById(store, id);
+    if (!task || task.done) continue;
+    setTaskDone(store, id, true);
+    count += 1;
+  }
+  return count;
+}
+
+export function moveTasksToDay(store, taskIds, day) {
+  if (!isValidDay(day)) return 0;
+  let count = 0;
+  for (const id of taskIds ?? []) {
+    const task = taskById(store, id);
+    if (!task || task.day === day) continue;
+    updateTask(store, id, { day });
+    count += 1;
+  }
+  return count;
+}
+
+/** Deletes tasks and returns snapshots (id, index, task) so the UI can offer one undo. */
+export function deleteTasks(store, taskIds) {
+  const wanted = new Set(taskIds ?? []);
+  const snapshots = [];
+  store.tasks = store.tasks.filter((task, index) => {
+    if (!wanted.has(task.id)) return true;
+    snapshots.push({ index, task: { ...task } });
+    return false;
+  });
+  return snapshots;
+}
+
+export function restoreTasks(store, snapshots) {
+  const ordered = [...(snapshots ?? [])].sort((left, right) => left.index - right.index);
+  for (const snapshot of ordered) {
+    if (taskById(store, snapshot.task.id)) continue;
+    store.tasks.splice(Math.max(0, Math.min(snapshot.index, store.tasks.length)), 0, snapshot.task);
+  }
+}
+
+function normalizeViews(raw) {
+  const views = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') continue;
+    const name = toText(item.name).trim();
+    if (!name) continue;
+    let id = toText(item.id).trim();
+    if (!id || seen.has(id)) id = `v${views.length + 1}${Date.now().toString(36).slice(-3)}`;
+    seen.add(id);
+    views.push({
+      id,
+      name,
+      filter: ['open', 'all', 'done'].includes(item.filter) ? item.filter : 'open',
+      projectId: toText(item.projectId) || 'all',
+      query: toText(item.query),
+      createdAt: toNumber(item.createdAt, Date.now()),
+    });
+    if (views.length >= 30) break;
+  }
+  return views;
+}
+
+export function addView(store, input = {}) {
+  const views = normalizeViews([{ ...input, id: '' }]);
+  if (!views.length) return null;
+  const view = { ...views[0], id: `v${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}` };
+  store.settings.views = [...store.settings.views, view].slice(-30);
+  return view;
+}
+
+export function removeView(store, viewId) {
+  const before = store.settings.views.length;
+  store.settings.views = store.settings.views.filter(view => view.id !== viewId);
+  return store.settings.views.length !== before;
+}
+
+export function viewMatches(view, state = {}) {
+  return (view.filter ?? 'open') === (state.filter ?? 'open')
+    && (view.projectId ?? 'all') === (state.projectId ?? 'all')
+    && (view.query ?? '') === (state.query ?? '');
 }

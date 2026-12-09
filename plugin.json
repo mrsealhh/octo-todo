@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.4.0",
-  "description": "A day-first personal todo board: quick capture with natural dates, recurring tasks and checklists, manual or automatic runs across a pool of local/cloud/SSH projects and bots, reports for review, plus CSV/Markdown/XLSX/JSON import-export.",
+  "version": "0.5.0",
+  "description": "A day-first personal todo board with quick capture, recurring tasks, checklists, estimates and daily capacity, manual/auto runs across local/cloud/SSH projects and bots, reports for review, and CSV/Markdown/XLSX/JSON import-export.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -373,6 +373,10 @@
                 "type": "string"
               },
               "description": "Checklist item texts."
+            },
+            "estimate": {
+              "type": "number",
+              "description": "Estimated minutes (0-1440)."
             }
           },
           "required": [
@@ -451,6 +455,10 @@
                 "type": "string"
               },
               "description": "Replace the checklist texts (all undone)."
+            },
+            "estimate": {
+              "type": "number",
+              "description": "Estimated minutes (0-1440)."
             }
           },
           "required": [
@@ -677,7 +685,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：一句话快速录入（明天 / #项目 / !重要），支持重复任务、检查项和“自动/仅手动”执行；可把待办随机分配给本机/云主机/SSH 项目或 Bot，执行完回传报告，你复核或打回；支持 CSV/Markdown/Excel/JSON 导入导出。"
+      "description": "每天只计划当天的事：一句话录入、重复任务、检查项、预计工时与当日容量；可多选批量顺延/分配/完成，保存常用筛选；自动或手动把待办分给本机/云主机/SSH 项目或 Bot，执行完回传报告再复核。"
     }
   }
 }
