@@ -76,6 +76,15 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 一轮结束（回合完成/失败）、验收、批量完成后调用 `scheduleAutopilotTopUp()`（4 秒防抖），只在 `autopilot.mode==='auto'` 时生效。
 - 池子负载用 `poolLoad()` 展示；不要为此新增运行状态字段。
 
+## 队列可靠性（v0.9）
+
+- 启动时 `reconcileRunsOnStart()`：用 `sessions.list()` 对账；**会话不存在 → failed（中断）**，存在但 `isTurnActive!==true` → review。只跑一次，失败（无权限/接口不可用）静默跳过，不能阻塞 activate。
+- `reconcileRuns()` 在 core.js，不改状态机规则；测试覆盖孤儿/空闲/正常三种。
+- 并发上限：`settings.autopilot.maxPerAgent / maxPerProject`（默认 2）。`pickPoolTarget` 用 `targetAtCapacity()` 过滤，`planAssignments` 透传，**不要**在 UI 里自己算运行数。
+- 绑定优先：`eligibleForTask(task, target)` 只允许绑定项目目标（Bot 目标放行）；`planAssignments` 在没有匹配目标时会**回退**到任意目标，避免任务彻底分不出去。
+- 队列解释：容量行用 `planAutopilot().capacitySkipped` 显示「容量 N」，`queuedAgentTasks` 显示「队列 N」；数字必须来自真实计划，不要估。
+- `planAssignments` 里 `target` 必须用 `let`（回退重试会重新赋值）。
+
 ## 项目绑定与模板（v0.7）
 
 - 绑定字段在 project 上：`bindingProjectId / bindingProjectName / bindingWorkspacePath`，只用 `setProjectBinding()` 改；`normalizeStore` 会保留。

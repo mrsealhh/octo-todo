@@ -42,6 +42,7 @@ import {
   parseEstimate,
   parseQuickAdd,
   planAutopilot,
+  reconcileRuns,
   poolLoad,
   pickPoolTarget,
   planAssignments,
@@ -196,6 +197,54 @@ function effectiveDay() {
 function defaultExecution() {
   const value = config.get(KEY.defaultExecution);
   return value === 'manual' ? 'manual' : 'auto';
+}
+
+function dispatchCaps() {
+  return {
+    maxPerAgent: store.settings.autopilot?.maxPerAgent ?? 2,
+    maxPerProject: store.settings.autopilot?.maxPerProject ?? 2,
+  };
+}
+
+/** Tasks in a todo project bound to a code project only want targets of that project. */
+function eligibleForTask(task, target) {
+  if (!task || !target) return true;
+  if (target.kind === 'bot') return true;
+  const todoProject = store.projects.find(project => project.id === task.projectId);
+  const bound = todoProject?.bindingProjectId;
+  if (!bound) return true;
+  return target.projectId === bound;
+}
+
+async function reconcileRunsOnStart() {
+  const running = store.tasks.filter(task => task.dispatch?.state === 'running');
+  if (!running.length) return;
+  let list;
+  try {
+    list = await sessions.list();
+  } catch {
+    return;
+  }
+  const live = [];
+  const idle = [];
+  for (const session of Array.isArray(list) ? list : []) {
+    const itemId = session?.itemId;
+    if (!itemId) continue;
+    live.push(itemId);
+    if (session.isTurnActive !== true) idle.push(itemId);
+  }
+  const result = reconcileRuns(store, live, {
+    idleIds: idle,
+    interruptedMessage: t('应用重启后找不到这次执行的会话', 'The session is gone after a restart'),
+  });
+  if (result.interrupted || result.recovered) {
+    saveSoon(0);
+    ui.toast(
+      t(`恢复执行状态：中断 ${result.interrupted}，转为待复核 ${result.recovered}`,
+        `Recovered runs: ${result.interrupted} interrupted, ${result.recovered} ready for review`),
+      { kind: result.interrupted ? 'warning' : 'info' },
+    );
+  }
 }
 
 function defaultProjectId() {
@@ -719,6 +768,7 @@ export async function activate(pluginCtx) {
   statusItem.onClick = () => void openBoard();
   ctx.subscriptions.push(statusItem);
 
+  await reconcileRunsOnStart();
   await maybeRollover();
   store.settings.lastOpenedDay = dayKey();
   saveSoon(0);
@@ -1031,10 +1081,16 @@ function statsRow(stats, compact) {
   const pct = Math.round((done / total) * 100);
   const capacity = capacityState(store, effectiveDay(), store.settings.capacityMinutes);
   const queue = queuedAgentTasks(store, effectiveDay()).length;
+  const queuePlan = planAutopilot(store, {
+    limit: Math.max(1, store.settings.autopilot.limit),
+    capacityMinutes: store.settings.capacityMinutes,
+    respectCapacity: store.settings.capacityGuard !== false,
+  });
+  const capacityWaiting = queuePlan.capacitySkipped.length;
   const capacityText = capacity.planned
     ? t(
-      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : capacity.capacity ? ` · 剩余 ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))}` : ''}${queue ? ` · 队列 ${queue}` : ''}`,
-      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : capacity.capacity ? ` · ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))} left` : ''}${queue ? ` · queue ${queue}` : ''}`,
+      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : capacity.capacity ? ` · 剩余 ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))}` : ''}${queue ? ` · 队列 ${queue}${capacityWaiting ? `（容量 ${capacityWaiting}）` : ''}` : ''}`,
+      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : capacity.capacity ? ` · ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))} left` : ''}${queue ? ` · queue ${queue}${capacityWaiting ? ` (capacity ${capacityWaiting})` : ''}` : ''}`,
     )
     : '';
   return ui.column({ gap: 0.35 }, [
@@ -2264,6 +2320,24 @@ function openSettingsDialog() {
           width: 120,
           onChange: value => { draft.autopilotLimit = value; },
         }),
+        ui.numberField({
+          label: t('每 Agent 并发', 'Per agent'),
+          value: Number(draft.maxPerAgent) || 1,
+          min: 1,
+          max: 10,
+          step: 1,
+          width: 120,
+          onChange: value => { draft.maxPerAgent = String(Number(value) || 1); },
+        }),
+        ui.numberField({
+          label: t('每项目并发', 'Per project'),
+          value: Number(draft.maxPerProject) || 1,
+          min: 1,
+          max: 10,
+          step: 1,
+          width: 120,
+          onChange: value => { draft.maxPerProject = String(Number(value) || 1); },
+        }),
         ui.select({
           label: t('分配策略', 'Strategy'),
           options: [
@@ -2384,6 +2458,8 @@ function openSettingsDialog() {
             store.settings.autopilot.mode = draft.autopilotMode;
             store.settings.autopilot.limit = Number(draft.autopilotLimit) || 2;
             store.settings.autopilot.strategy = draft.autopilotStrategy;
+            store.settings.autopilot.maxPerAgent = Number(draft.maxPerAgent) || 1;
+            store.settings.autopilot.maxPerProject = Number(draft.maxPerProject) || 1;
             store.settings.capacityMinutes = Number(draft.capacityMinutes) || 0;
             store.settings.capacityGuard = draft.capacityGuard !== false;
             void config.set(KEY.capacityGuard, draft.capacityGuard !== false);
@@ -3515,7 +3591,7 @@ async function runAutopilot(options = {}) {
       capacityMinutes: store.settings.capacityMinutes,
       respectCapacity: store.settings.capacityGuard !== false,
     });
-    const plan = planAssignments(store, queuePlan.tasks, { strategy, dryRun: true });
+    const plan = planAssignments(store, queuePlan.tasks, { strategy, dryRun: true, ...dispatchCaps(), eligibleForTask });
     return {
       ...result,
       dryRun: true,
@@ -3542,7 +3618,7 @@ async function runAutopilot(options = {}) {
     });
     result.capacitySkipped = queuePlan.capacitySkipped;
     result.remainingCapacity = queuePlan.remaining;
-    const plan = planAssignments(store, queuePlan.tasks, { strategy });
+    const plan = planAssignments(store, queuePlan.tasks, { strategy, ...dispatchCaps(), eligibleForTask });
     applyAssignments(store, plan.pairs, strategy);
     result.assigned = plan.pairs.map(pair => ({ id: pair.taskId, target: pair.target.name, kind: pair.target.kind }));
     result.unassigned = plan.unassigned.map(task => task.id);
@@ -3890,7 +3966,11 @@ function openAssignTask(taskId) {
     void openAutoAssignDialog([taskId]);
     return;
   }
-  const target = pickPoolTarget(store, { strategy: store.settings.autopilot.strategy });
+  const target = pickPoolTarget(store, {
+    strategy: store.settings.autopilot.strategy,
+    ...dispatchCaps(),
+    eligible: candidate => eligibleForTask(task, candidate),
+  });
   if (!target) {
     ui.toast(t('执行池里没有可用目标', 'No available target in the pool'), { kind: 'warning' });
     return;

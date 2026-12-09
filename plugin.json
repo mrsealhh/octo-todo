@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.8.0",
-  "description": "A day-first personal todo board: quick capture, recurring tasks, checklists, estimates with a capacity-aware agent queue, saved filters, batch actions, and one-way TAPD story import; runs across local/cloud/SSH projects and bots.",
+  "version": "0.9.0",
+  "description": "A day-first personal todo board with quick capture, recurring tasks, checklists, estimates, a capacity- and concurrency-aware agent queue, project bindings, saved views, batch actions and one-way TAPD import.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -739,7 +739,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：一句话录入、重复任务、检查项、预计工时与容量、批量与筛选；可一键把 TAPD 分配给我的需求导入今日待办；自动或手动把待办分给本机/云主机/SSH 项目或 Bot，执行完回传报告再复核。"
+      "description": "每天只计划当天的事：一句话录入、重复任务、检查项、预计工时与容量、批量与筛选、项目绑定与 TAPD 导入；自动执行按容量、每 Agent/项目并发和绑定目标排队，重启后会恢复中断的执行状态。"
     }
   }
 }

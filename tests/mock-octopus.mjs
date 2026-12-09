@@ -35,6 +35,7 @@ export const fixtures = {
   currentProjectId: null,
   secretCookie: '',
   tapdJson: null,
+  sessions: [],
   launchId: 'item-1',
   failLaunch: null,
 };
@@ -262,7 +263,7 @@ export const bots = {
 };
 
 export const sessions = {
-  list: async () => [],
+  list: async () => fixtures.sessions,
   active: undefined,
   sendPrompt: async (itemId, prompt) => { calls.sessionPrompts.push({ itemId, prompt }); return true; },
   cancel: async itemId => { calls.cancelledSessions.push(itemId); return true; },
@@ -373,6 +374,7 @@ export function resetCalls() {
   fixtures.pickSave = null;
   fixtures.secretCookie = '';
   fixtures.tapdJson = null;
+  fixtures.sessions = [];
   fixtures.failLaunch = null;
   fixtures.currentProjectId = null;
   fixtures.launchId = 'item-1';

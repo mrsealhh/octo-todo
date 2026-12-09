@@ -4,7 +4,7 @@
 // (projectId), whether it is done, when it is due (due) and when it was created (createdAt).
 // Journaling is deliberately small: one JSON document, saved through ctx.globalState.
 
-export const STORE_VERSION = 1;
+export const STORE_VERSION = 2;
 
 const DAY_MS = 86400000;
 export const PROJECT_COLORS = ['accent', 'success', 'warning', 'danger', 'secondary'];
@@ -255,7 +255,7 @@ export function createStore() {
       dismissedRollover: '',
       pool: [],
       assignCursor: 0,
-      autopilot: { mode: 'off', limit: 2, strategy: 'random' },
+      autopilot: { mode: 'off', limit: 2, strategy: 'random', maxPerAgent: 2, maxPerProject: 2 },
       capacityMinutes: 240,
       capacityGuard: true,
       views: [],
@@ -324,6 +324,8 @@ export function normalizeStore(raw) {
       mode: settings.autopilot?.mode === 'auto' ? 'auto' : 'off',
       limit: Math.max(1, Math.min(10, toNumber(settings.autopilot?.limit, 2))),
       strategy: ASSIGN_STRATEGIES.includes(settings.autopilot?.strategy) ? settings.autopilot.strategy : 'random',
+      maxPerAgent: Math.max(1, Math.min(10, toNumber(settings.autopilot?.maxPerAgent, 2))),
+      maxPerProject: Math.max(1, Math.min(10, toNumber(settings.autopilot?.maxPerProject, 2))),
     },
     capacityMinutes: Math.max(0, Math.min(1440, toNumber(settings.capacityMinutes, 240))),
     capacityGuard: settings.capacityGuard !== false,
@@ -373,6 +375,7 @@ export function normalizeStore(raw) {
   store.tasks = tasks;
   store.templates = normalizeTemplates(raw.templates);
   store.seq = Math.max(maxSeq, 1);
+  store.version = STORE_VERSION;
   return store;
 }
 
@@ -1055,10 +1058,12 @@ function eligibleTargets(store, options = {}) {
   const busy = options.excludeBusy === false ? new Set() : busyWorkspaces(store);
   return poolTargets(store).filter(target => {
     if (excludedIds.has(target.id)) return false;
+    if (typeof options.eligible === 'function' && !options.eligible(target)) return false;
     if (target.kind === 'bot') return true;
     if (!target.projectId || !target.agentId) return false;
     const key = `${target.projectId}|${target.workspacePath ?? ''}`;
-    return !busy.has(key);
+    if (busy.has(key)) return false;
+    return !targetAtCapacity(store, target, options);
   });
 }
 
@@ -1104,7 +1109,27 @@ export function planAssignments(store, tasks, options = {}) {
   const used = [];
   const pairs = [];
   for (const task of tasks) {
-    const target = pickPoolTarget(store, { strategy, rng: options.rng, excludeIds: used, dryRun: options.dryRun === true });
+    let target = pickPoolTarget(store, {
+      strategy,
+      rng: options.rng,
+      excludeIds: used,
+      dryRun: options.dryRun === true,
+      eligible: options.eligibleForTask
+        ? target => options.eligibleForTask(task, target)
+        : options.eligible,
+      maxPerAgent: options.maxPerAgent,
+      maxPerProject: options.maxPerProject,
+    });
+    if (!target && options.eligibleForTask) {
+      target = pickPoolTarget(store, {
+        strategy,
+        rng: options.rng,
+        excludeIds: used,
+        dryRun: options.dryRun === true,
+        maxPerAgent: options.maxPerAgent,
+        maxPerProject: options.maxPerProject,
+      });
+    }
     if (!target) break;
     used.push(target.id);
     pairs.push({ taskId: task.id, target });
@@ -1625,4 +1650,56 @@ export function templateToInput(template, options = {}) {
     estimate: template.estimate,
     checklist: (template.checklist ?? []).map(text => ({ text, done: false })),
   };
+}
+
+// ---------------------------------------------------------------- run reconciliation & load caps
+
+/** Running count per agent and per code project, used to cap parallel work. */
+export function runningLoad(store) {
+  const byAgent = new Map();
+  const byProject = new Map();
+  for (const task of runningTasks(store)) {
+    const agentId = task.dispatch?.agentId || '';
+    const projectId = task.dispatch?.projectId || '';
+    if (agentId) byAgent.set(agentId, (byAgent.get(agentId) ?? 0) + 1);
+    if (projectId) byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
+  }
+  return { byAgent, byProject };
+}
+
+/**
+ * After an app/plugin restart or reload, a task may still say "running" although its session is gone.
+ * Live sessions that are idle are treated as finished. Returns how many were repaired.
+ */
+export function reconcileRuns(store, liveSessionIds, options = {}) {
+  const live = new Set(liveSessionIds ?? []);
+  const idle = new Set(options.idleIds ?? []);
+  let interrupted = 0;
+  let recovered = 0;
+  for (const task of store.tasks) {
+    if (task.dispatch?.state !== 'running') continue;
+    const sessionId = task.dispatch.sessionId;
+    if (!sessionId || !live.has(sessionId)) {
+      finishRun(store, task.id, {
+        error: options.interruptedMessage || '应用重启后找不到这次执行的会话',
+        stopReason: 'interrupted',
+      });
+      interrupted += 1;
+    } else if (idle.has(sessionId)) {
+      finishRun(store, task.id, { stopReason: 'recovered' });
+      recovered += 1;
+    }
+  }
+  return { interrupted, recovered };
+}
+
+/** True when the target's agent or project already reached its cap. */
+export function targetAtCapacity(store, target, options = {}) {
+  if (!target || target.kind === 'bot') return false;
+  const load = runningLoad(store);
+  const maxAgent = Number(options.maxPerAgent);
+  const maxProject = Number(options.maxPerProject);
+  if (Number.isFinite(maxAgent) && maxAgent > 0 && (load.byAgent.get(target.agentId) ?? 0) >= maxAgent) return true;
+  if (Number.isFinite(maxProject) && maxProject > 0 && (load.byProject.get(target.projectId) ?? 0) >= maxProject) return true;
+  return false;
 }

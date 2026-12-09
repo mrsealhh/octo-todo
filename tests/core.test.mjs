@@ -46,6 +46,9 @@ import {
   planAssignments,
   planAutopilot,
   planImport,
+  reconcileRuns,
+  runningLoad,
+  targetAtCapacity,
   poolLoad,
   remainingCapacity,
   poolSummary,
@@ -879,4 +882,77 @@ test('templates capture fields and turn into a task input', () => {
   const normalized = normalizeStore({ templates: [{ name: 'x', title: 'y', estimate: 99999 }] });
   assert.equal(normalized.templates.length, 1);
   assert.equal(normalized.templates[0].estimate, 1440);
+});
+
+test('migrates a version 1 store and fills new fields', () => {
+  const legacy = {
+    version: 1,
+    seq: 3,
+    projects: [{ id: 'inbox', name: '杂活', color: 'secondary', order: 0, system: true }],
+    tasks: [{ id: 't1', title: '旧任务', day: TODAY, projectId: 'inbox' }],
+    settings: { defaultProjectId: 'inbox', showCompleted: true, rollover: 'ask' },
+  };
+  const store = normalizeStore(legacy);
+  assert.equal(store.version, 2);
+  assert.equal(store.tasks[0].execution, 'auto');
+  assert.equal(store.tasks[0].estimate, 0);
+  assert.deepEqual(store.tasks[0].checklist, []);
+  assert.deepEqual(store.settings.pool, []);
+  assert.deepEqual(store.settings.views, []);
+  assert.equal(store.settings.autopilot.maxPerAgent, 2);
+  assert.equal(store.settings.capacityGuard, true);
+});
+
+test('running load caps agents and projects', () => {
+  const store = createStore();
+  const a = addPoolTarget(store, { agentId: 'opencode', projectId: 'p1', projectName: 'a' });
+  const b = addPoolTarget(store, { agentId: 'opencode', projectId: 'p2', projectName: 'b' });
+  const running = addTask(store, { title: 'running', day: TODAY });
+  updateDispatch(store, running.id, { state: 'running', projectId: 'p1', agentId: 'opencode' });
+  const load = runningLoad(store);
+  assert.equal(load.byAgent.get('opencode'), 1);
+  assert.equal(load.byProject.get('p1'), 1);
+  assert.equal(targetAtCapacity(store, a, { maxPerAgent: 1 }), true);
+  assert.equal(targetAtCapacity(store, b, { maxPerAgent: 1 }), true, 'the same agent is busy');
+  assert.equal(targetAtCapacity(store, b, { maxPerAgent: 2, maxPerProject: 1 }), false);
+  assert.equal(pickPoolTarget(store, { maxPerAgent: 1 }), null, 'every target uses the busy agent');
+});
+
+test('assignment can be limited to the bound code project', () => {
+  const store = createStore();
+  const work = addProject(store, '工作', 'accent');
+  setProjectBinding(store, work.id, { projectId: 'p2', projectName: 'repo-b' });
+  addPoolTarget(store, { agentId: 'opencode', projectId: 'p1', projectName: 'a' });
+  addPoolTarget(store, { agentId: 'opencode', projectId: 'p2', projectName: 'b' });
+  const bound = addTask(store, { title: 'bound', day: TODAY, projectId: work.id });
+  const free = addTask(store, { title: 'free', day: TODAY });
+  const eligible = (task, target) => {
+    const project = store.projects.find(entry => entry.id === task.projectId);
+    return !project?.bindingProjectId || target.projectId === project.bindingProjectId;
+  };
+  const plan = planAssignments(store, [bound], { strategy: 'random', rng: () => 0.99, eligibleForTask: eligible });
+  assert.equal(plan.pairs[0].target.projectId, 'p2');
+  // Without a matching target it falls back to any target rather than blocking.
+  const onlyOther = planAssignments(store, [bound], {
+    strategy: 'random',
+    rng: () => 0,
+    eligibleForTask: (task, target) => target.projectId === 'nope',
+  });
+  assert.equal(onlyOther.pairs.length, 1);
+});
+
+test('reconcileRuns repairs orphaned and idle runs', () => {
+  const store = createStore();
+  const orphan = addTask(store, { title: 'orphan', day: TODAY });
+  updateDispatch(store, orphan.id, { state: 'running', sessionId: 'gone' });
+  const idle = addTask(store, { title: 'idle', day: TODAY });
+  updateDispatch(store, idle.id, { state: 'running', sessionId: 'idle-1' });
+  const alive = addTask(store, { title: 'alive', day: TODAY });
+  updateDispatch(store, alive.id, { state: 'running', sessionId: 'busy-1' });
+  const result = reconcileRuns(store, ['idle-1', 'busy-1'], { idleIds: ['idle-1'] });
+  assert.deepEqual(result, { interrupted: 1, recovered: 1 });
+  assert.equal(orphan.dispatch.state, 'failed');
+  assert.match(orphan.dispatch.error, /重启/);
+  assert.equal(idle.dispatch.state, 'review');
+  assert.equal(alive.dispatch.state, 'running');
 });

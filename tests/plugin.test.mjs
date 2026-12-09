@@ -868,3 +868,79 @@ test('TAPD stories import into today and do not duplicate on re-import', async (
   const after = payload(await tool('list').execute({ includeDone: true }));
   assert.equal(after.count, 1, 'the same TAPD story is updated, not duplicated');
 });
+
+test('activation repairs runs whose sessions disappeared', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore([{ id: 't1', title: '孤儿运行', day: today, projectId: 'inbox' }], []);
+  data.tasks[0].dispatch = { state: 'running', sessionId: 'gone', attempts: 1, startedAt: 1 };
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.sessions = [];
+  await plugin.activate(ctx);
+  await settle(420);
+  const saved = ctx.__global.get('todo.data.v1');
+  assert.equal(saved.tasks[0].dispatch.state, 'failed');
+  assert.match(saved.tasks[0].dispatch.error, /会话/);
+});
+
+test('an idle live session becomes ready for review after a reload', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore([{ id: 't1', title: '跑完了', day: today, projectId: 'inbox' }], []);
+  data.tasks[0].dispatch = { state: 'running', sessionId: 's1', attempts: 1, startedAt: 1 };
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.sessions = [{ itemId: 's1', isTurnActive: false, state: 'idle' }];
+  await plugin.activate(ctx);
+  await settle(420);
+  const saved = ctx.__global.get('todo.data.v1');
+  assert.equal(saved.tasks[0].dispatch.state, 'review');
+});
+
+test('autopilot prefers the bound code project of the todo project', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore(
+    [{ id: 't1', title: '绑定任务', day: today, projectId: 'pfoo' }],
+    [poolAgent('p1', 'repo-a'), poolAgent('p2', 'repo-b')],
+  );
+  data.projects.push({ id: 'pfoo', name: '工作', color: 'accent', order: 1, bindingProjectId: 'p2', bindingProjectName: 'repo-b' });
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.projects = [
+    { id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' },
+    { id: 'p2', name: 'repo-b', path: '/tmp/b', deviceKey: 'local', locationKind: 'local' },
+  ];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p1';
+  await plugin.activate(ctx);
+
+  const result = payload(await tool('autopilot').execute({ count: 1 }));
+  assert.equal(result.launched.filter(item => item.ok).length, 1);
+  assert.equal(host.calls.launches[0].options.workingDirectory, '/tmp/b');
+});
+
+test('per-agent concurrency keeps autopilot from stacking runs', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore(
+    [
+      { id: 't0', title: '在跑', day: today, projectId: 'inbox' },
+      { id: 't1', title: '排队', day: today, projectId: 'inbox' },
+    ],
+    [poolAgent('p1', 'repo-a')],
+  );
+  data.tasks[0].dispatch = { state: 'running', sessionId: 'live', agentId: 'opencode', projectId: 'p1' };
+  data.settings.autopilot.maxPerAgent = 1;
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.projects = [{ id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.sessions = [{ itemId: 'live', isTurnActive: true, state: 'running' }];
+  await plugin.activate(ctx);
+
+  const result = payload(await tool('autopilot').execute({ count: 2 }));
+  assert.equal(host.calls.launches.length, 0);
+  assert.equal(result.assigned.length, 0);
+});
