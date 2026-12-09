@@ -67,6 +67,15 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 容量：`store.settings.capacityMinutes`（默认 240），比较逻辑只在 `capacityState()`；超出用 warning 色，不要自己算百分比。
 - 快速录入里带单位的时长 token（`1.5h`）算工时，纯数字留给日期/标题，别抢。
 
+## 容量排队（v0.6）
+
+- 自动执行的挑选只走 `planAutopilot()`：基线是「今天已完成 + running/queued 任务的预计工时」，剩下的才分给候选；**不要**用 `capacityState.planned` 当基线（会把候选自己重复计入）。
+- `capacityMinutes === 0` 表示关闭容量限制；`settings.capacityGuard=false` 或 `respectCapacity=false` 时整体不限制。
+- 估算为 0 的任务视为「未知工时」，永远允许启动；有估算且超出剩余容量的进 `capacitySkipped`，留给手动或下一轮。
+- `queued` 状态不再进入 `autopilotCandidates`：它应该由「先启动已分配」这一步消费，避免重复分配。
+- 一轮结束（回合完成/失败）、验收、批量完成后调用 `scheduleAutopilotTopUp()`（4 秒防抖），只在 `autopilot.mode==='auto'` 时生效。
+- 池子负载用 `poolLoad()` 展示；不要为此新增运行状态字段。
+
 ## 导入导出
 
 - 列定义只在 `portability.js` 的 `COLUMNS` 里改；`taskToRow` 与 `headerRow` 自动跟随，测试会校验键顺序。

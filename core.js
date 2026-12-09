@@ -247,6 +247,7 @@ export function createStore() {
       assignCursor: 0,
       autopilot: { mode: 'off', limit: 2, strategy: 'random' },
       capacityMinutes: 240,
+      capacityGuard: true,
       views: [],
     },
   };
@@ -312,6 +313,7 @@ export function normalizeStore(raw) {
       strategy: ASSIGN_STRATEGIES.includes(settings.autopilot?.strategy) ? settings.autopilot.strategy : 'random',
     },
     capacityMinutes: Math.max(0, Math.min(1440, toNumber(settings.capacityMinutes, 240))),
+    capacityGuard: settings.capacityGuard !== false,
     views: normalizeViews(settings.views),
   };
 
@@ -1023,7 +1025,7 @@ export function busyWorkspaces(store) {
   return busy;
 }
 
-function targetBusyCount(store, target) {
+export function targetBusyCount(store, target) {
   return runningTasks(store).filter(task => task.dispatch?.projectId === target.projectId
     && (task.dispatch?.workspacePath ?? '') === (target.workspacePath ?? '')).length;
 }
@@ -1126,6 +1128,7 @@ export function autopilotCandidates(store, today = dayKey()) {
   const tasks = store.tasks.filter(task => !task.done
     && task.day === today
     && task.dispatch?.state !== 'running'
+    && task.dispatch?.state !== 'queued'
     && task.dispatch?.state !== 'accepted'
     && task.execution !== 'manual');
   return tasks.sort((left, right) => {
@@ -1444,4 +1447,70 @@ export function viewMatches(view, state = {}) {
   return (view.filter ?? 'open') === (state.filter ?? 'open')
     && (view.projectId ?? 'all') === (state.projectId ?? 'all')
     && (view.query ?? '') === (state.query ?? '');
+}
+
+// ---------------------------------------------------------------- capacity-aware queueing
+
+/** Minutes still free today, and what is already planned. */
+export function remainingCapacity(store, day, capacityMinutes = store.settings.capacityMinutes) {
+  const state = capacityState(store, day, capacityMinutes);
+  return {
+    capacity: state.capacity,
+    planned: state.planned,
+    remaining: state.capacity > 0 ? Math.max(0, state.capacity - state.planned) : Infinity,
+  };
+}
+
+/**
+ * Today's tasks autopilot may start now: respects the run limit and, when `respectCapacity`, the
+ * remaining minutes. Tasks without an estimate always pass (there is nothing to compare).
+ */
+export function planAutopilot(store, options = {}) {
+  const day = options.today ?? dayKey();
+  const respect = options.respectCapacity !== false;
+  const capacity = Math.max(0, Number(options.capacityMinutes ?? store.settings.capacityMinutes) || 0);
+  const limit = Math.max(1, Number(options.limit) || 1);
+  const state = capacityState(store, day, capacity);
+  // Capacity already consumed by finished work and runs that are in flight; the candidates below are not counted yet.
+  const committed = store.tasks
+    .filter(task => task.day === day && (task.done || ['running', 'queued'].includes(task.dispatch?.state)))
+    .reduce((sum, task) => sum + Math.max(0, task.estimate || 0), 0);
+  let remaining = capacity > 0 ? Math.max(0, capacity - committed) : Infinity;
+  const tasks = [];
+  const skipped = [];
+  for (const task of autopilotCandidates(store, day)) {
+    if (tasks.length >= limit) {
+      skipped.push({ id: task.id, reason: 'limit' });
+      continue;
+    }
+    const estimate = Math.max(0, task.estimate || 0);
+    if (respect && capacity > 0 && estimate > remaining) {
+      skipped.push({ id: task.id, reason: 'capacity' });
+      continue;
+    }
+    tasks.push(task);
+    if (Number.isFinite(remaining)) remaining = Math.max(0, remaining - estimate);
+  }
+  return {
+    tasks,
+    skipped,
+    capacity,
+    planned: state.planned,
+    remaining: Number.isFinite(remaining) ? remaining : 0,
+    capacitySkipped: skipped.filter(entry => entry.reason === 'capacity').map(entry => entry.id),
+  };
+}
+
+/** Running count per pool target, for showing load in the pool dialog. */
+export function poolLoad(store) {
+  const load = new Map();
+  for (const task of runningTasks(store)) {
+    const key = `${task.dispatch?.projectId ?? ''}|${task.dispatch?.workspacePath ?? ''}`;
+    load.set(key, (load.get(key) ?? 0) + 1);
+  }
+  return poolTargets(store, { includeDisabled: true }).map(target => ({
+    id: target.id,
+    name: target.name,
+    running: load.get(`${target.projectId}|${target.workspacePath ?? ''}`) ?? 0,
+  }));
 }

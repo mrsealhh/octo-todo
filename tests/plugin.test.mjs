@@ -722,3 +722,28 @@ test('saved filters can be created from the current filter', async () => {
   dialog = host.calls.dialogTree;
   assert.ok(texts(dialog).includes('工作视图'), texts(dialog).join('|'));
 });
+
+test('autopilot respects the daily capacity and reports what it deferred', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore(
+    [
+      { id: 't1', title: '大任务', day: today, projectId: 'inbox', estimate: 90 },
+      { id: 't2', title: '小任务', day: today, projectId: 'inbox', estimate: 60 },
+    ],
+    [poolAgent('p1', 'repo-a')],
+  );
+  data.settings.capacityMinutes = 120;
+  data.settings.capacityGuard = true;
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.projects = [{ id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  await plugin.activate(ctx);
+
+  const result = payload(await tool('autopilot').execute({ count: 5 }));
+  assert.equal(result.launched.filter(item => item.ok).length, 1);
+  assert.equal(result.capacitySkipped.length, 1);
+  assert.equal(host.calls.launches.length, 1);
+  assert.match(host.calls.launches[0].options.prompt, /大任务/);
+});

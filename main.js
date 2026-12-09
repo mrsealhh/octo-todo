@@ -42,6 +42,8 @@ import {
   normalizeStore,
   parseEstimate,
   parseQuickAdd,
+  planAutopilot,
+  poolLoad,
   pickPoolTarget,
   planAssignments,
   planImport,
@@ -125,6 +127,7 @@ const KEY = {
   autopilotStrategy: `${PLUGIN_ID}.autopilotStrategy`,
   coordinatorBot: `${PLUGIN_ID}.coordinatorBot`,
   defaultExecution: `${PLUGIN_ID}.defaultExecution`,
+  capacityGuard: `${PLUGIN_ID}.capacityGuard`,
 };
 
 const CMD = {
@@ -396,6 +399,8 @@ function readSettings() {
   const mode = config.get(KEY.rollover);
   if (ROLLOVER_MODES.includes(mode)) store.settings.rollover = mode;
 
+  const guard = config.get(KEY.capacityGuard);
+  if (typeof guard === 'boolean') store.settings.capacityGuard = guard;
   const autopilot = config.get(KEY.autopilot);
   if (autopilot === 'auto' || autopilot === 'off') store.settings.autopilot.mode = autopilot;
   const limit = Number(config.get(KEY.autopilotLimit));
@@ -867,10 +872,11 @@ function statsRow(stats, compact) {
   const total = stats.total;
   const pct = Math.round((done / total) * 100);
   const capacity = capacityState(store, effectiveDay(), store.settings.capacityMinutes);
+  const queue = queuedAgentTasks(store, effectiveDay()).length;
   const capacityText = capacity.planned
     ? t(
-      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : ''}`,
-      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : ''}`,
+      `预计 ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · 超出 ${formatMinutes(capacity.overBy)}` : capacity.capacity ? ` · 剩余 ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))}` : ''}${queue ? ` · 队列 ${queue}` : ''}`,
+      `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : capacity.capacity ? ` · ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))} left` : ''}${queue ? ` · queue ${queue}` : ''}`,
     )
     : '';
   return ui.column({ gap: 0.35 }, [
@@ -2022,6 +2028,11 @@ function openSettingsDialog() {
           width: 150,
           onChange: value => { draft.capacityMinutes = String(Number(value) || 0); },
         }),
+        ui.switch({
+          label: t('自动执行遵守容量', 'Autopilot respects capacity'),
+          value: draft.capacityGuard,
+          onChange: value => { draft.capacityGuard = value === true; },
+        }),
         ui.select({
           label: t('新任务默认', 'New tasks default to'),
           options: [
@@ -2118,6 +2129,8 @@ function openSettingsDialog() {
             store.settings.autopilot.limit = Number(draft.autopilotLimit) || 2;
             store.settings.autopilot.strategy = draft.autopilotStrategy;
             store.settings.capacityMinutes = Number(draft.capacityMinutes) || 0;
+            store.settings.capacityGuard = draft.capacityGuard !== false;
+            void config.set(KEY.capacityGuard, draft.capacityGuard !== false);
             coordinatorBot = draft.coordinatorBot;
             setDefaultProject(store, draft.defaultProjectId);
             uiState.composer.projectId = draft.defaultProjectId;
@@ -2701,6 +2714,7 @@ function handleTurnFinished(payload) {
   const failed = task.dispatch.state === 'failed';
   saveSoon();
   refreshSurfaces();
+  scheduleAutopilotTopUp();
   ui.toast(
     failed
       ? t(`「${task.title}」执行失败`, `"${task.title}" failed`)
@@ -2731,6 +2745,7 @@ function acceptTask(taskId, options = {}) {
   if (!task) return;
   acceptRun(store, taskId, { complete: options.complete === true, note: options.note });
   commit({ toast: t(`「${task.title}」已通过复核`, `"${task.title}" accepted`), kind: 'success' });
+  scheduleAutopilotTopUp();
 }
 
 async function openRejectDialog(taskId) {
@@ -3186,11 +3201,24 @@ function seedPoolFromProjects() {
   return added;
 }
 
+let autopilotTopUp = null;
+
+function scheduleAutopilotTopUp(delay = 4000) {
+  if (store.settings.autopilot?.mode !== 'auto') return;
+  if (autopilotTopUp) clearTimeout(autopilotTopUp);
+  autopilotTopUp = setTimeout(() => {
+    autopilotTopUp = null;
+    void runAutopilot({ source: 'auto', silent: true });
+  }, delay);
+}
+
 function startAutopilotTimer() {
   if (autopilotTimer) clearInterval(autopilotTimer);
   autopilotTimer = null;
   if (autopilotStart) clearTimeout(autopilotStart);
   autopilotStart = null;
+  if (autopilotTopUp) clearTimeout(autopilotTopUp);
+  autopilotTopUp = null;
   if (store.settings.autopilot?.mode !== 'auto') return;
   autopilotStart = setTimeout(() => {
     autopilotStart = null;
@@ -3225,13 +3253,20 @@ async function runAutopilot(options = {}) {
   const waiting = queuedAgentTasks(store);
   const candidates = autopilotCandidates(store);
   if (options.dryRun) {
-    const plan = planAssignments(store, candidates.slice(0, slots), { strategy, dryRun: true });
+    const queuePlan = planAutopilot(store, {
+      limit: slots,
+      capacityMinutes: store.settings.capacityMinutes,
+      respectCapacity: store.settings.capacityGuard !== false,
+    });
+    const plan = planAssignments(store, queuePlan.tasks, { strategy, dryRun: true });
     return {
       ...result,
       dryRun: true,
       assigned: plan.pairs.map(pair => ({ id: pair.taskId, target: pair.target.name, kind: pair.target.kind })),
       unassigned: plan.unassigned.map(task => task.id),
       waiting: waiting.slice(0, slots).map(task => task.id),
+      capacitySkipped: queuePlan.capacitySkipped,
+      remainingCapacity: queuePlan.remaining,
     };
   }
 
@@ -3243,7 +3278,14 @@ async function runAutopilot(options = {}) {
   }
 
   if (slots > 0) {
-    const plan = planAssignments(store, candidates.slice(0, slots), { strategy });
+    const queuePlan = planAutopilot(store, {
+      limit: slots,
+      capacityMinutes: store.settings.capacityMinutes,
+      respectCapacity: store.settings.capacityGuard !== false,
+    });
+    result.capacitySkipped = queuePlan.capacitySkipped;
+    result.remainingCapacity = queuePlan.remaining;
+    const plan = planAssignments(store, queuePlan.tasks, { strategy });
     applyAssignments(store, plan.pairs, strategy);
     result.assigned = plan.pairs.map(pair => ({ id: pair.taskId, target: pair.target.name, kind: pair.target.kind }));
     result.unassigned = plan.unassigned.map(task => task.id);

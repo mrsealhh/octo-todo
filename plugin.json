@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.5.0",
-  "description": "A day-first personal todo board with quick capture, recurring tasks, checklists, estimates and daily capacity, manual/auto runs across local/cloud/SSH projects and bots, reports for review, and CSV/Markdown/XLSX/JSON import-export.",
+  "version": "0.6.0",
+  "description": "A day-first personal todo board with quick capture, recurring tasks, checklists, estimates and a capacity-aware queue: autopilot only starts what fits today, across local/cloud/SSH projects or bots, with reports for review.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -271,6 +271,17 @@
             "zh-CN": {
               "label": "新任务默认允许自动执行",
               "description": "manual=新建后只有手动 ▶ 才会执行；已有任务可在行菜单或编辑框里单独切换。"
+            }
+          }
+        },
+        "mrsealhh.todo.capacityGuard": {
+          "type": "bool",
+          "default": true,
+          "label": "Autopilot respects daily capacity",
+          "localized": {
+            "zh-CN": {
+              "label": "自动执行遵守每日容量",
+              "description": "开启后，预计工时会超出当天容量的任务不会被自动启动，等你手动处理或调整容量。"
             }
           }
         }
@@ -685,7 +696,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：一句话录入、重复任务、检查项、预计工时与当日容量；可多选批量顺延/分配/完成，保存常用筛选；自动或手动把待办分给本机/云主机/SSH 项目或 Bot，执行完回传报告再复核。"
+      "description": "每天只计划当天的事：一句话录入、重复任务、检查项、预计工时与容量；自动执行只启动今天装得下的任务，跑完释放容量就自动补位；可多选批量处理、保存筛选；支持 CSV/Markdown/Excel/JSON 导入导出。"
     }
   }
 }

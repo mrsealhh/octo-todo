@@ -43,7 +43,10 @@ import {
   parseQuickAdd,
   pickPoolTarget,
   planAssignments,
+  planAutopilot,
   planImport,
+  poolLoad,
+  remainingCapacity,
   poolSummary,
   poolTargets,
   queuedAgentTasks,
@@ -783,4 +786,44 @@ test('saved views normalize and match the current filter state', () => {
   const normalized = normalizeStore({ settings: { views: [{ name: 'x', filter: 'nope' }, { name: '' }] } });
   assert.equal(normalized.settings.views.length, 1);
   assert.equal(normalized.settings.views[0].filter, 'open');
+});
+
+test('planAutopilot only takes what fits the remaining capacity', () => {
+  const store = createStore();
+  const big = addTask(store, { title: 'big', day: TODAY, estimate: 90 });
+  const small = addTask(store, { title: 'small', day: TODAY, estimate: 60 });
+  const noEstimate = addTask(store, { title: 'unknown', day: TODAY });
+
+  const tight = planAutopilot(store, { today: TODAY, capacityMinutes: 120, limit: 5 });
+  assert.deepEqual(tight.tasks.map(task => task.title), ['big', 'unknown']);
+  assert.deepEqual(tight.capacitySkipped, [small.id]);
+  assert.equal(tight.remaining, 30);
+
+  const relaxed = planAutopilot(store, { today: TODAY, capacityMinutes: 240, limit: 5 });
+  assert.deepEqual(relaxed.tasks.map(task => task.title), ['big', 'small', 'unknown']);
+  assert.equal(relaxed.capacitySkipped.length, 0);
+
+  const unlimited = planAutopilot(store, { today: TODAY, capacityMinutes: 0, limit: 5 });
+  assert.equal(unlimited.capacitySkipped.length, 0, 'capacity 0 disables the guard');
+
+  const ignored = planAutopilot(store, { today: TODAY, capacityMinutes: 30, limit: 5, respectCapacity: false });
+  assert.equal(ignored.tasks.length, 3, 'the guard can be turned off');
+  assert.equal(ignored.capacitySkipped.length, 0);
+
+  const limited = planAutopilot(store, { today: TODAY, capacityMinutes: 240, limit: 1 });
+  assert.equal(limited.tasks.length, 1);
+  assert.equal(limited.skipped.filter(entry => entry.reason === 'limit').length, 2);
+});
+
+test('remainingCapacity and poolLoad reflect the day', () => {
+  const store = createStore();
+  addPoolTarget(store, { agentId: 'opencode', projectId: 'p1', projectName: 'a' });
+  const a = addTask(store, { title: 'A', day: TODAY, estimate: 60 });
+  const b = addTask(store, { title: 'B', day: TODAY, estimate: 30 });
+  setTaskDone(store, a.id, true);
+  assert.deepEqual(remainingCapacity(store, TODAY, 120), { capacity: 120, planned: 90, remaining: 30 });
+  updateDispatch(store, b.id, { state: 'running', projectId: 'p1' });
+  const load = poolLoad(store);
+  assert.equal(load.length, 1);
+  assert.equal(load[0].running, 1);
 });
