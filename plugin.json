@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.11.0",
+  "version": "1.0.0",
   "description": "A day-first personal todo board with tags, blocked states, time tracking, quick capture, recurring tasks, checklists, capacities, agent queues, project bindings, TAPD import and a daily digest for people and bots.",
   "publisher": "mrsealhh",
   "license": "MIT",
@@ -32,16 +32,20 @@
     },
     "projects": "read",
     "bots": "read",
-    "secrets": true,
+    "secrets": {
+      "optional": true
+    },
     "process": {
       "run": [
         "curl"
-      ]
+      ],
+      "optional": true
     },
     "shell": {
       "open": [
         "www.tapd.cn"
-      ]
+      ],
+      "optional": true
     },
     "notifications": true
   },

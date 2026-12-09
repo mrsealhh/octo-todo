@@ -16,6 +16,7 @@ export const calls = {
   launches: [],
   process: [],
   shells: [],
+  permissionRequests: [],
   selectedProjects: [],
   sessionPrompts: [],
   cancelledSessions: [],
@@ -253,6 +254,8 @@ export const agents = {
   onSignal: () => disposable(),
   lastSignal: () => null,
   sessions: [],
+  deniedPermissions: [],
+  grantPermissions: true,
 };
 
 export const bots = {
@@ -364,7 +367,14 @@ export const shell = {
   open: async url => { calls.shells.push(String(url)); return true; },
 };
 export const notifications = { show: async () => true };
-export const permissions = { has: () => true, request: async () => true, onDidChange: () => disposable() };
+export const permissions = {
+  has: key => !fixtures.deniedPermissions.includes(key),
+  request: async key => {
+    calls.permissionRequests.push(key);
+    return fixtures.grantPermissions !== false;
+  },
+  onDidChange: () => disposable(),
+};
 export const scheduler = {
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   setInterval: (fn, ms) => setInterval(fn, ms),
@@ -376,6 +386,9 @@ export function resetCalls() {
   calls.launches.length = 0;
   calls.process.length = 0;
   calls.shells.length = 0;
+  calls.permissionRequests.length = 0;
+  fixtures.deniedPermissions = [];
+  fixtures.grantPermissions = true;
   calls.selectedProjects.length = 0;
   calls.sessionPrompts.length = 0;
   calls.cancelledSessions.length = 0;

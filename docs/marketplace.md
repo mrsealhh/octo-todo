@@ -45,9 +45,9 @@ If the namespace `mrsealhh` is unavailable, rename the id to `<account>.todo` an
 | `agents.context` | Medium | `@todo` references in the composer |
 | `mcp.tools` | Medium | Hosted `todo_*` tools for agents and Bots |
 | `bots: read` | Low | List bots for pool targets and the coordinator label |
-| `secrets` | High | Store the TAPD cookie in the OS keychain |
-| `process.run: curl` | High | TAPD's web API needs the browser cookie; host `net.fetch` strips it |
-| `shell.open: www.tapd.cn` | Medium | Open a story's TAPD page from the task |
+| `secrets` (optional) | High | Store the TAPD cookie in the OS keychain; requested only when TAPD import is used |
+| `process.run: curl` (optional) | High | TAPD's web API needs the browser cookie; host `net.fetch` strips it |
+| `shell.open: www.tapd.cn` (optional) | Medium | Open a story's TAPD page from the task |
 | `notifications` | Low | Daily reminder and review notifications |
 
 TAPD is optional. If you do not use it, the cookie is never read and no request is made.
@@ -71,6 +71,7 @@ Capture at 1440×900 and 480 wide:
 6. Settings (autopilot, capacity, reminder, caps).
 
 Save as `docs/screenshots/01-board.png` … and reference them in README. GIFs are optional.
+Steps and demo data are in `docs/screenshots/README.md`.
 
 ## Upload
 

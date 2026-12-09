@@ -21,7 +21,8 @@ async function loadPlugin() {
     .replace("from './core.js'", "from '../../core.js'")
     .replace("from './portability.js'", "from '../../portability.js'")
     .replace("from './tapd.js'", "from '../../tapd.js'")
-    .replace("from './week.js'", "from '../../week.js'");
+    .replace("from './week.js'", "from '../../week.js'")
+    .replace("from './tapd-ui.js'", "from '../../tapd-ui.js'");
   const file = path.join(tmp, `plugin-${seq}.mjs`);
   await writeFile(file, patched, 'utf8');
   return import(`${pathToFileURL(file).href}?v=${seq}`);
@@ -1051,4 +1052,25 @@ test('TAPD re-import marks changed stories and updates in place', async () => {
   const list = payload(await tool('list').execute({ includeDone: true }));
   assert.equal(list.count, 1);
   assert.equal(list.tasks[0].title, '新标题');
+});
+
+test('TAPD asks for its optional permissions only when importing', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await host.config.set('mrsealhh.todo.tapdWorkspaceId', 'ws1');
+  host.fixtures.secretCookie = 'dsc-token=abc';
+  host.fixtures.deniedPermissions = ['secrets', 'process.run'];
+  host.fixtures.tapdJson = {
+    data: { total_count: 1, stories_list: [{ Story: { id: '1', name: '权限后的需求', status: 'planning', current_owner: '张三' } }] },
+  };
+  await plugin.activate(ctx);
+
+  assert.deepEqual(host.calls.permissionRequests, [], 'activation must not ask for TAPD permissions');
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  await findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '从 TAPD 导入需求').p.onClick();
+  await settle(200);
+  assert.ok(host.calls.permissionRequests.includes('secrets'));
+  assert.ok(host.calls.permissionRequests.includes('process.run'));
+  assert.ok(texts(host.calls.dialogTree).some(text => String(text).includes('权限后的需求')));
 });

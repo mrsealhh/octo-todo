@@ -22,8 +22,9 @@ public sealed class OctoTodoSmokeTests : IAsyncDisposable
         var portability = File.ReadAllText(Path.Combine(root, "portability.js"));
         var tapd = File.ReadAllText(Path.Combine(root, "tapd.js"));
         var week = File.ReadAllText(Path.Combine(root, "week.js"));
+        var tapdUi = File.ReadAllText(Path.Combine(root, "tapd-ui.js"));
         var skill = File.ReadAllText(Path.Combine(root, "skills/todo-planner/SKILL.md"));
-        _h.Plugin("mrsealhh.todo", main, extra, ("core.js", core), ("portability.js", portability), ("tapd.js", tapd), ("week.js", week), ("skills/todo-planner/SKILL.md", skill));
+        _h.Plugin("mrsealhh.todo", main, extra, ("core.js", core), ("portability.js", portability), ("tapd.js", tapd), ("week.js", week), ("tapd-ui.js", tapdUi), ("skills/todo-planner/SKILL.md", skill));
 
         var read = Octopus.Plugins.Manifests.PluginManifestReader.ReadPackage(
             Path.Combine(_h.BuiltinRoot, "mrsealhh.todo"), Octopus.Core.Plugins.PluginSource.Builtin, requireDirectoryName: true);

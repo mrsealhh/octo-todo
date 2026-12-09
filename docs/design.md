@@ -413,7 +413,26 @@ v0.5 只是提示「今天预计 5h / 容量 4h」，但没有阻止自动执行
 - 周视图拆到 `week.js`（deps 注入），`main.js` 仍是主要 UI；后续可把 TAPD 弹窗和对话框继续拆出。
 - 新增 CI（语法检查 + 全部 Node 测试 + manifest/打包）、MIT LICENSE、CHANGELOG、上架清单与权限风险表。
 
-## 18. 后续路线
+## 18. 模块化与可选权限（v1.0）
 
-1. **v1.0**：继续拆分 `main.js`（TAPD 弹窗、执行/复核对话框），补视觉回归与市场截图；把 TAPD 做成可选权限插件。
-2. **v1.1**：多端只读快照与 Bot/IM 推送，仍不引入服务端写冲突。
+### 18.1 拆分边界
+
+- `week.js` / `tapd-ui.js` 都是「UI + deps」模块：不 import `octopus`，只 import 纯模块（`tapd.js`、`portability.js`）。
+- `main.js` 负责组装 deps（store、ui、t、宿主 API），这样模块可测、可读，也不会把 store 捕获成旧引用。
+- 后续可继续把「执行/复核」对话框、设置、项目管理拆出；原则同上。
+
+### 18.2 TAPD 权限改为可选
+
+- `secrets`、`process.run: curl`、`shell.open: www.tapd.cn` 在 manifest 标 `optional: true`，启用插件时不再强要。
+- 首次点「TAPD 导入」时 `ensureTapdAccess()` 逐个 `permissions.request()`；拒绝就只提示，不影响其余功能。
+- 代价：TAPD 导入前的首次交互多一步授权；收益：不用 TAPD 的人只看到低风险权限集。
+
+### 18.3 发布准备
+
+- 截图需要真实图形会话：`docs/screenshots/README.md` 给出演示数据、尺寸和清单；仓库里不伪造截图。
+- CI 覆盖语法、104 个测试与打包；市场文案与风险表在 `docs/marketplace.md`。
+
+## 19. 后续路线
+
+1. **v1.1**：执行/复核对话框、设置与项目管理继续拆出；视觉回归与市场截图。
+2. **v1.2**：多端只读快照与 Bot/IM 推送，仍不引入服务端写冲突。

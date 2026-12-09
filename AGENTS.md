@@ -85,6 +85,15 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 增量靠 `story.modified` 与 `task.external.modified` 字符串比较（TAPD 是 `YYYY-MM-DD HH:mm:ss`）；导入时把 modified 写回 `external`。没有 modified 的旧数据按「已导入」处理，不标记更新。
 - 导入完成写 `settings.tapdSync = {lastAt, workspaceId}`。
 
+## 模块拆分（v1.0）
+
+- `main.js`：视图、面板、命令、执行/复核、设置、导入导出、池与视图；仍是大头。
+- `week.js`：周视图，`renderWeekBoard(deps)`；`tapd-ui.js`：TAPD 导入对话框，`openTapdImportDialog(deps)`。
+- 拆分模块**不得 import `octopus`**，宿主 API（fs/proc/secrets/config/permissions）一律通过 deps 注入；可 import 纯模块（`tapd.js`、`portability.js`）。
+- 改动模块时同步：`tests/plugin.test.mjs` 的 import 重写、`tools/package.mjs` 的 RUNTIME、`tools/host-smoke` 的文件列表。
+- `tapd-ui.js` 的 `ensureTapdAccess(deps)` 在每次拉取前调用 `permissions.has/request`；manifest 里 `secrets/process/shell` 已标 `optional: true`，不要在激活时申请。
+- 不要在模块里捕获 `store` 的旧引用：deps 每次调用时组装（见 `openTapdImportDialog` 包装）。
+
 ## 周视图模块（v0.11）
 
 - 周视图在 `week.js`，通过 `renderWeekBoard(deps)` 注入 `ui/t/store/uiState/...`；`main.js` 的 `renderWeekBoard()` 只是组装 deps。

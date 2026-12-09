@@ -3,6 +3,13 @@
 All notable changes to Octo Todo (`mrsealhh.todo`). The plugin keeps one JSON document in the host's
 plugin storage; newer versions normalize older data on load.
 
+## 1.0.0
+
+- **TAPD import dialog extracted** into `tapd-ui.js` (deps injected, host APIs stay in `main.js`).
+- **TAPD permissions are optional**: `secrets`, `process.run: curl` and `shell.open: www.tapd.cn` are requested
+  only when the import dialog needs them, instead of at enable time.
+- Version 1.0: feature set considered complete for daily use; remaining work is visual review and marketplace publishing.
+
 ## 0.11.0
 
 - **Daily reminder**: configurable time (default 09:00), shows open/review/capacity/overdue summary once a day.
