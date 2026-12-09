@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.10.0",
-  "description": "A day-first personal todo board with tags, blocked states, time tracking, quick capture, recurring tasks, checklists, estimates and a capacity/concurrency-aware agent queue, project bindings and TAPD import.",
+  "version": "0.11.0",
+  "description": "A day-first personal todo board with tags, blocked states, time tracking, quick capture, recurring tasks, checklists, capacities, agent queues, project bindings, TAPD import and a daily digest for people and bots.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -42,7 +42,8 @@
       "open": [
         "www.tapd.cn"
       ]
-    }
+    },
+    "notifications": true
   },
   "contributes": {
     "views": [
@@ -739,6 +740,23 @@
             "bot"
           ]
         }
+      },
+      {
+        "id": "mrsealhh.todo.tools.digest",
+        "name": "todo_digest",
+        "description": "Read a markdown digest of a day: open/done counts, review and blocked items, overdue, focus, queue and capacity. Bots use this for a daily report.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "day": {
+              "type": "string",
+              "description": "Day as YYYY-MM-DD; defaults to today."
+            }
+          }
+        }
       }
     ],
     "contextProviders": [
@@ -773,7 +791,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：标签与阻塞状态、实际计时、一句话录入、重复任务、检查项、预计工时与容量、周视图、批量与筛选、项目绑定与 TAPD 导入；自动执行按容量、并发和目标排队。"
+      "description": "每天只计划当天的事：标签/阻塞/计时、一句话录入、重复任务、检查项、容量、周视图、批量与筛选、项目绑定与 TAPD 导入；支持每日提醒与 Bot 可调用的日报摘要。"
     }
   }
 }

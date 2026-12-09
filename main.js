@@ -24,6 +24,7 @@ import {
   autopilotCandidates,
   createdLabel,
   createStore,
+  dailyDigest,
   dayKey,
   dayNumber,
   dayStats,
@@ -43,6 +44,7 @@ import {
   normalizeStore,
   parseEstimate,
   parseQuickAdd,
+  reminderDue,
   pauseAllTimers,
   pauseTimer,
   planAutopilot,
@@ -103,6 +105,7 @@ import {
   toXlsx,
   parseFlexibleDate,
 } from './portability.js';
+import { renderWeekBoard as renderWeekBoardView } from './week.js';
 import {
   STORY_LIST_PATH,
   TAPD_HOST,
@@ -123,6 +126,7 @@ const {
   env,
   fs,
   mcp,
+  notifications,
   panels,
   projects,
   secrets,
@@ -787,6 +791,8 @@ export async function activate(pluginCtx) {
   await reconcileRunsOnStart();
   if (pauseAllTimers(store)) saveSoon(0);
   startTimerTicker();
+  startReminderTimer();
+  setTimeout(() => { void checkDailyReminder(); }, 2000)?.unref?.();
   await maybeRollover();
   store.settings.lastOpenedDay = dayKey();
   saveSoon(0);
@@ -805,6 +811,60 @@ export async function activate(pluginCtx) {
   }
 }
 
+function startReminderTimer() {
+  if (reminderTimer) clearInterval(reminderTimer);
+  reminderTimer = setInterval(() => { void checkDailyReminder(); }, 5 * 60 * 1000);
+  reminderTimer?.unref?.();
+}
+
+function digestText(digest) {
+  const c = digest.capacity;
+  const lines = [
+    t(`${digest.stats.open} 项待办 · ${digest.stats.done} 项完成 · ${digest.review.length} 项待复核`,
+      `${digest.stats.open} open · ${digest.stats.done} done · ${digest.review.length} to review`),
+    t(
+      `预计 ${formatMinutes(c.planned) || '0m'} / 容量 ${formatMinutes(c.capacity) || '不限'}${c.over ? `（超出 ${formatMinutes(c.overBy)}）` : ''}${c.spent ? ` · 实际 ${formatMinutes(c.spent)}` : ''}`,
+      `est. ${formatMinutes(c.planned) || '0m'} / ${formatMinutes(c.capacity) || 'no limit'}${c.over ? ` (${formatMinutes(c.overBy)} over)` : ''}${c.spent ? ` · tracked ${formatMinutes(c.spent)}` : ''}`,
+    ),
+    digest.overdue.length ? t(`逾期 ${digest.overdue.length} 项`, `${digest.overdue.length} overdue`) : '',
+    digest.blocked.length ? t(`阻塞 ${digest.blocked.length} 项`, `${digest.blocked.length} blocked`) : '',
+    digest.focus.length
+      ? t(`今日焦点：${digest.focus.map(task => task.title).join('、')}`, `Focus: ${digest.focus.map(task => task.title).join(', ')}`)
+      : '',
+  ];
+  return lines.filter(Boolean).join('\n');
+}
+
+function digestMarkdown(digest) {
+  const lines = [
+    `# ${t('今日待办', 'Today')} · ${formatFullDate(digest.day)}`,
+    '',
+    digestText(digest).split('\n').map(line => `- ${line}`).join('\n'),
+  ];
+  const section = (title, tasks) => {
+    if (!tasks.length) return;
+    lines.push('', `## ${title}`, ...tasks.slice(0, 10).map(task => `- ${task.title}`));
+  };
+  section(t('待复核', 'Waiting for review'), digest.review);
+  section(t('逾期', 'Overdue'), digest.overdue);
+  section(t('阻塞', 'Blocked'), digest.blocked);
+  section(t('今日焦点', 'Focus'), digest.focus);
+  section(t('排队中', 'Queued'), digest.queued);
+  return lines.join('\n');
+}
+
+async function checkDailyReminder() {
+  if (!ready || !reminderDue(store)) return;
+  const digest = dailyDigest(store, dayKey());
+  store.settings.reminders.lastShownDay = dayKey();
+  saveSoon(0);
+  try {
+    await notifications.show(t('今日待办', 'Today’s tasks'), digestText(digest));
+  } catch {
+    // notifications are optional; a denied permission must not break the day
+  }
+}
+
 function startTimerTicker() {
   if (timerTicker) clearInterval(timerTicker);
   timerTicker = setInterval(() => {
@@ -818,6 +878,8 @@ export function deactivate() {
   saveTimer = null;
   if (timerTicker) clearInterval(timerTicker);
   timerTicker = null;
+  if (reminderTimer) clearInterval(reminderTimer);
+  reminderTimer = null;
   if (autopilotTimer) clearInterval(autopilotTimer);
   autopilotTimer = null;
   if (autopilotStart) clearTimeout(autopilotStart);
@@ -1742,93 +1804,28 @@ async function moveTasksDialog(taskIds) {
 }
 
 function renderWeekBoard() {
-  const today = dayKey();
-  const anchor = uiState.day || today;
-  const days = weekDays(anchor);
-  return ui.scroll({ direction: 'vertical' }, ui.row({ justify: 'center', align: 'start' }, ui.column({
-    gap: 1.2,
-    padding: [2, 2.5],
-    width: 'fill',
-    grow: 1,
-  }, [
-    ui.row({ gap: 0.5, align: 'center', wrap: true }, [
-      ui.icon('lucide:calendar-days', { size: 'sm', color: 'accent' }),
-      ui.text(t('本周', 'This week'), { variant: 'title' }),
-      ui.text(`${formatMonthDay(days[0])} – ${formatMonthDay(days[6])}`, { variant: 'caption', color: 'secondary', grow: 1 }),
-      ui.iconButton({ icon: 'lucide:chevron-left', size: 'sm', tooltip: t('上一周', 'Previous week'), onClick: () => goDay(addDays(anchor, -7)) }),
-      ui.iconButton({ icon: 'lucide:chevron-right', size: 'sm', tooltip: t('下一周', 'Next week'), onClick: () => goDay(addDays(anchor, 7)) }),
-      ui.button({ label: t('回今天', 'Today'), size: 'sm', variant: 'ghost', onClick: () => goToday() }),
-      ui.button({
-        label: t('日视图', 'Day view'),
-        size: 'sm',
-        icon: 'lucide:list',
-        onClick: () => { uiState.viewMode = 'day'; refreshSurfaces(); },
-      }),
-    ]),
-    ui.row({ gap: 0.5, align: 'start', wrap: false }, days.map(day => weekColumn(day, today))),
-    ui.text(t('拖拽任务到别的日期即可顺延；点日期标题进入当天。', 'Drag a task onto another day to move it; click a day header to open it.'), {
-      variant: 'caption',
-      color: 'muted',
-    }),
-    boardFooter(),
-  ])));
-}
-
-function weekColumn(day, today) {
-  const stats = dayStats(store, day);
-  const list = tasksOn(store, day, { filter: 'open' }).slice(0, 10);
-  return ui.column({
-    key: `week:${day}`,
-    gap: 0.3,
-    grow: 1,
-    padding: [0.5, 0.4],
-    radius: 8,
-    background: day === today ? 'surfaceMuted' : undefined,
-    border: day === today ? 'accent' : undefined,
-    onDrop: draggedId => {
-      if (!draggedId) return;
-      const task = taskById(store, draggedId);
-      if (!task) return;
-      updateTask(store, draggedId, { day });
-      commit({ toast: t(`已移到 ${day}`, `Moved to ${day}`), kind: 'info' });
-    },
-  }, [
-    ui.column({
-      gap: 0.1,
-      align: 'center',
-      onClick: () => { uiState.viewMode = 'day'; goDay(day); },
-    }, [
-      ui.text(WEEKDAY_SHORT[weekdayOf(day)], {
-        variant: 'caption',
-        align: 'center',
-        color: day === today ? 'accent' : 'muted',
-      }),
-      ui.text(String(dayNumber(day)), { variant: day === today ? 'heading' : 'body', align: 'center' }),
-      ui.text(stats.total ? `${stats.open}/${stats.total}` : '—', { variant: 'caption', align: 'center', color: 'muted' }),
-    ]),
-    ...list.map(task => ui.row({
-      key: `week-task:${task.id}`,
-      dragId: task.id,
-      padding: [0.25, 0.3],
-      radius: 4,
-      background: 'surfaceRaised',
-    }, [
-      ui.text(task.title, {
-        variant: 'caption',
-        truncate: true,
-        onClick: () => openEditor(task.id, task.day),
-      }),
-    ])),
-    stats.open > list.length
-      ? ui.text(t(`还有 ${stats.open - list.length} 项`, `${stats.open - list.length} more`), { variant: 'caption', color: 'muted' })
-      : null,
-    ui.iconButton({
-      icon: 'lucide:plus',
-      size: 'sm',
-      tooltip: t('在这天添加', 'Add on this day'),
-      onClick: () => openEditor(null, day),
-    }),
-  ]);
+  return renderWeekBoardView({
+    ui,
+    t,
+    store,
+    uiState,
+    dayKey,
+    weekDays,
+    formatMonthDay,
+    WEEKDAY_SHORT,
+    weekdayOf,
+    dayNumber,
+    dayStats,
+    tasksOn,
+    updateTask,
+    taskById,
+    commit,
+    openEditor,
+    goDay,
+    goToday,
+    refreshSurfaces,
+    boardFooter,
+  });
 }
 
 function boardFooter() {
@@ -2676,6 +2673,22 @@ function openSettingsDialog() {
         }),
       ]),
       ui.divider(),
+      ui.divider(),
+      ui.text(t('每日提醒', 'Daily reminder'), { variant: 'caption', color: 'secondary' }),
+      ui.row({ gap: 0.75, align: 'end', wrap: true }, [
+        ui.switch({
+          label: t('到点提醒今日概览', 'Remind me of today'),
+          value: draft.reminderEnabled,
+          onChange: value => { draft.reminderEnabled = value === true; },
+        }),
+        ui.input({
+          label: t('时间（HH:MM）', 'Time (HH:MM)'),
+          placeholder: '09:00',
+          value: draft.reminderTime,
+          width: 120,
+          onChange: value => { draft.reminderTime = value; },
+        }),
+      ]),
       ui.row({ gap: 0.5, align: 'center', wrap: true }, [
         ui.text(t(`共 ${store.tasks.length} 项，其中 ${store.tasks.filter(task => task.done).length} 项已完成`, `${store.tasks.length} tasks, ${store.tasks.filter(task => task.done).length} done`), {
           variant: 'caption',
@@ -2707,7 +2720,12 @@ function openSettingsDialog() {
             store.settings.autopilot.maxPerProject = Number(draft.maxPerProject) || 1;
             store.settings.capacityMinutes = Number(draft.capacityMinutes) || 0;
             store.settings.capacityGuard = draft.capacityGuard !== false;
+            store.settings.reminders.enabled = draft.reminderEnabled !== false;
+            store.settings.reminders.time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(draft.reminderTime ?? ''))
+              ? draft.reminderTime
+              : store.settings.reminders.time;
             void config.set(KEY.capacityGuard, draft.capacityGuard !== false);
+            void checkDailyReminder();
             coordinatorBot = draft.coordinatorBot;
             setDefaultProject(store, draft.defaultProjectId);
             uiState.composer.projectId = draft.defaultProjectId;
@@ -2946,6 +2964,26 @@ function registerTools() {
     },
   }));
 
+  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.digest`, {
+    async execute(args = {}) {
+      const day = isValidDay(args.day) ? args.day : dayKey();
+      const digest = dailyDigest(store, day);
+      return toolText({
+        day,
+        text: digestMarkdown(digest),
+        open: digest.stats.open,
+        done: digest.stats.done,
+        review: digest.review.length,
+        overdue: digest.overdue.length,
+        blocked: digest.blocked.length,
+        queued: digest.queued.length,
+        plannedMinutes: digest.capacity.planned,
+        capacityMinutes: digest.capacity.capacity,
+        spentMinutes: digest.capacity.spent,
+      });
+    },
+  }));
+
   disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.autopilot`, {
     async execute(args = {}) {
       const result = await runAutopilot({
@@ -3098,6 +3136,7 @@ let autopilotTimer = null;
 let autopilotStart = null;
 let coordinatorBot = '';
 let timerTicker = null;
+let reminderTimer = null;
 function readDispatchDefaults() {
   const agentId = config.get(KEY.dispatchAgent);
   if (typeof agentId === 'string' && agentId) dispatchDefaults.agentId = agentId;
@@ -4248,10 +4287,29 @@ async function readTapdCredentials() {
   };
 }
 
-async function tapdFetchStories({ workspaceId, cookie, me }) {
+async function tapdFetchStories({ workspaceId, cookie, me, maxPages = 4 }) {
   if (!workspaceId) throw new Error(t('缺少 TAPD 项目 ID', 'TAPD workspace id is missing'));
   if (!cookie) throw new Error(t('缺少 TAPD Cookie', 'TAPD cookie is missing'));
-  const body = buildStoryListBody({ workspaceId, perpage: 50, dscToken: dscTokenOf(cookie) });
+  let items = [];
+  let total = 0;
+  let pages = 0;
+  const seen = new Set();
+  for (let page = 1; page <= maxPages; page += 1) {
+    const result = await tapdFetchStoryPage({ workspaceId, cookie, me, page });
+    pages = page;
+    total = result.total || total;
+    for (const story of result.items) {
+      if (seen.has(story.id)) continue;
+      seen.add(story.id);
+      items.push(story);
+    }
+    if (!result.items.length || items.length >= result.total) break;
+  }
+  return { items, total: total || items.length, pages };
+}
+
+async function tapdFetchStoryPage({ workspaceId, cookie, me, page }) {
+  const body = buildStoryListBody({ workspaceId, page, perpage: 50, dscToken: dscTokenOf(cookie) });
   const dir = `${ctx.tmpPath}/tapd`;
   await fs.createDirectory(dir, { recursive: true });
   const id = `${Date.now()}-${Math.floor(Math.random() * 1000)}`;
@@ -4307,6 +4365,7 @@ function importTapdStories(stories, options = {}) {
   const projectId = store.projects.some(project => project.id === options.projectId)
     ? options.projectId
     : store.settings.defaultProjectId;
+  store.settings.tapdSync = { lastAt: Date.now(), workspaceId };
   let created = 0;
   let updated = 0;
   for (const story of stories ?? []) {
@@ -4317,6 +4376,7 @@ function importTapdStories(stories, options = {}) {
       url: storyUrl(workspaceId, story.id),
       workspaceId,
       title: story.title,
+      modified: story.modified || '',
     };
     const existing = taskByExternal(store, 'tapd', story.id);
     if (existing) {
@@ -4342,6 +4402,13 @@ function importTapdStories(stories, options = {}) {
   return { created, updated };
 }
 
+function isTapdStoryChanged(story, task) {
+  if (!task || !story?.modified) return false;
+  const previous = String(task.external?.modified ?? '');
+  if (!previous) return false;
+  return String(story.modified) > previous;
+}
+
 async function openTapdImportDialog() {
   const credentials = await readTapdCredentials();
   const draft = {
@@ -4351,6 +4418,9 @@ async function openTapdImportDialog() {
     projectId: uiState.project !== 'all' ? uiState.project : defaultProjectId(),
     stories: [],
     selected: [],
+    total: 0,
+    pages: 0,
+    onlyChanged: false,
     loading: false,
     loaded: false,
     attempted: false,
@@ -4367,8 +4437,15 @@ async function openTapdImportDialog() {
     try {
       const result = await tapdFetchStories({ workspaceId: draft.workspaceId, cookie: draft.cookie, me: draft.me });
       draft.stories = result.items;
-      const existing = result.items.filter(story => taskByExternal(store, 'tapd', story.id)).map(story => story.id);
-      draft.selected = result.items.filter(story => !existing.includes(story.id)).map(story => story.id);
+      draft.total = result.total;
+      draft.pages = result.pages;
+      draft.selected = result.items
+        .filter(story => {
+          const existing = taskByExternal(store, 'tapd', story.id);
+          if (!existing) return true;
+          return isTapdStoryChanged(story, existing);
+        })
+        .map(story => story.id);
       draft.loaded = true;
       draft.attempted = true;
       if (!result.items.length) {
@@ -4412,9 +4489,16 @@ async function openTapdImportDialog() {
         draft.attempted = true;
         setTimeout(() => { void load(); }, 30);
       }
-      const storyRows = draft.stories.map(story => {
+      const visibleStories = draft.onlyChanged
+        ? draft.stories.filter(story => {
+          const existing = taskByExternal(store, 'tapd', story.id);
+          return !existing || isTapdStoryChanged(story, existing);
+        })
+        : draft.stories;
+      const storyRows = visibleStories.map(story => {
         const selected = draft.selected.includes(story.id);
         const existing = taskByExternal(store, 'tapd', story.id);
+        const changed = existing && isTapdStoryChanged(story, existing);
         return ui.row({
           key: `tapd:${story.id}`,
           gap: 0.5,
@@ -4440,7 +4524,7 @@ async function openTapdImportDialog() {
                 story.statusLabel,
                 story.priority === 2 ? t('紧急', 'urgent') : story.priority === 1 ? t('重要', 'important') : '',
                 story.due ? t(`截止 ${story.due}`, `due ${story.due}`) : '',
-                existing ? t('已导入', 'imported') : '',
+                changed ? t('有更新', 'updated') : existing ? t('已导入', 'imported') : '',
               ].filter(Boolean).join(' · '),
               { variant: 'caption', color: 'muted', truncate: true },
             ),
@@ -4488,7 +4572,13 @@ async function openTapdImportDialog() {
         ])
         : ui.column({ gap: 0.7, grow: 1 }, [
           ui.row({ gap: 0.5, align: 'center', wrap: true }, [
-            ui.text(t(`项目 ${draft.workspaceId}${draft.me ? ` · ${draft.me}` : ''}`, `workspace ${draft.workspaceId}${draft.me ? ` · ${draft.me}` : ''}`), { variant: 'caption', color: 'muted', grow: 1 }),
+            ui.text(
+              t(
+                `项目 ${draft.workspaceId}${draft.me ? ` · ${draft.me}` : ''} · ${draft.stories.length}/${draft.total} 条${draft.pages ? ` · ${draft.pages} 页` : ''}`,
+                `workspace ${draft.workspaceId}${draft.me ? ` · ${draft.me}` : ''} · ${draft.stories.length}/${draft.total}${draft.pages ? ` · ${draft.pages} page(s)` : ''}`,
+              ),
+              { variant: 'caption', color: 'muted', grow: 1 },
+            ),
             ui.iconButton({ icon: 'lucide:settings-2', size: 'sm', tooltip: t('修改 Cookie / 项目', 'Edit cookie / workspace'), onClick: () => { draft.editing = true; invalidate(); } }),
             ui.button({ label: t('重新拉取', 'Reload'), size: 'sm', variant: 'ghost', icon: 'lucide:refresh-cw', loading: draft.loading, onClick: () => void load() }),
           ]),
@@ -4501,13 +4591,18 @@ async function openTapdImportDialog() {
               width: 190,
               onChange: value => { draft.projectId = value; },
             }),
+            ui.switch({
+              label: t('只看未导入/有更新', 'Only new or changed'),
+              value: draft.onlyChanged,
+              onChange: value => { draft.onlyChanged = value === true; invalidate(); },
+            }),
             ui.row({ grow: 1 }),
             ui.button({
               label: t('全选', 'Select all'),
               size: 'sm',
               variant: 'ghost',
-              disabled: !draft.stories.length,
-              onClick: () => { draft.selected = draft.stories.map(story => story.id); invalidate(); },
+              disabled: !visibleStories.length,
+              onClick: () => { draft.selected = visibleStories.map(story => story.id); invalidate(); },
             }),
           ]),
           ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.2 }, storyRows.length

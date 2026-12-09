@@ -35,6 +35,7 @@ export const fixtures = {
   currentProjectId: null,
   secretCookie: '',
   tapdJson: null,
+  tapdPages: null,
   sessions: [],
   launchId: 'item-1',
   failLaunch: null,
@@ -329,11 +330,23 @@ export function readFile(path) { return files.get(String(path)); }
 export const process = {
   run: async (program, args = []) => {
     calls.process.push({ program, args });
-    if (fixtures.tapdJson) {
-      const outIndex = args.indexOf('-o');
-      if (outIndex >= 0 && args[outIndex + 1]) {
-        files.set(String(args[outIndex + 1]), JSON.stringify(fixtures.tapdJson));
+    const outIndex = args.indexOf('-o');
+    const outPath = outIndex >= 0 ? String(args[outIndex + 1]) : '';
+    if (fixtures.tapdPages) {
+      const bodyIndex = args.indexOf('--data-binary');
+      const bodyPath = bodyIndex >= 0 ? String(args[bodyIndex + 1]).replace(/^@/, '') : '';
+      let page = 1;
+      try {
+        page = Number(JSON.parse(files.get(bodyPath)).page) || 1;
+      } catch {
+        page = 1;
       }
+      const payload = fixtures.tapdPages[page - 1] ?? { data: { stories_list: [], total_count: 0, page } };
+      if (outPath) files.set(outPath, JSON.stringify(payload));
+      return { exitCode: 0, stdout: '200', stderr: '' };
+    }
+    if (fixtures.tapdJson) {
+      if (outPath) files.set(outPath, JSON.stringify(fixtures.tapdJson));
       return { exitCode: 0, stdout: '200', stderr: '' };
     }
     return { exitCode: 0, stdout: '', stderr: '' };
@@ -374,6 +387,7 @@ export function resetCalls() {
   fixtures.pickSave = null;
   fixtures.secretCookie = '';
   fixtures.tapdJson = null;
+  fixtures.tapdPages = null;
   fixtures.sessions = [];
   fixtures.failLaunch = null;
   fixtures.currentProjectId = null;

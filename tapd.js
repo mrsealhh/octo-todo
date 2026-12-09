@@ -59,6 +59,7 @@ export function normalizeStory(raw) {
     creator: String(story.creator ?? story.reporter ?? '').trim(),
     created: String(story.created ?? '').trim(),
     due: String(story.due ?? story.end ?? '').trim(),
+    modified: String(story.modified ?? story.updated ?? '').trim(),
     priority: priorityOf(story.priority),
     priorityLabel: String(story.priority ?? '').trim(),
   };

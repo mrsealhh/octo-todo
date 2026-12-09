@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax check
+        run: |
+          for file in main.js core.js portability.js tapd.js week.js tools/package.mjs; do
+            node --check "$file"
+          done
+      - name: Unit and plugin tests
+        run: node --test tests/core.test.mjs tests/portability.test.mjs tests/tapd.test.mjs tests/plugin.test.mjs
+      - name: Validate manifest and build the package
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('plugin.json','utf8'))"
+          node tools/package.mjs

@@ -76,6 +76,21 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 一轮结束（回合完成/失败）、验收、批量完成后调用 `scheduleAutopilotTopUp()`（4 秒防抖），只在 `autopilot.mode==='auto'` 时生效。
 - 池子负载用 `poolLoad()` 展示；不要为此新增运行状态字段。
 
+## 提醒、日报与 TAPD 增量（v0.11）
+
+- 提醒只在 `reminderDue(store, now)` 为真时发一次：`settings.reminders.{enabled,time,lastShownDay}`；发出后立刻写 `lastShownDay`，用系统 `notifications.show`，失败静默。
+- 提醒检查在启动 2 秒后一次 + 每 5 分钟；定时器 `unref`，`deactivate` 清理。
+- `todo_digest` 与提醒共用 `dailyDigest()` + `digestMarkdown()`；不要另写一套统计。
+- TAPD 翻页最多 4 页（`tapdFetchStories({maxPages})`），按 id 去重；`parseStoryList` 的 `total` 决定是否继续，不要用「本页不足 50 条」判断（TAPD 的 total 可能更大）。
+- 增量靠 `story.modified` 与 `task.external.modified` 字符串比较（TAPD 是 `YYYY-MM-DD HH:mm:ss`）；导入时把 modified 写回 `external`。没有 modified 的旧数据按「已导入」处理，不标记更新。
+- 导入完成写 `settings.tapdSync = {lastAt, workspaceId}`。
+
+## 周视图模块（v0.11）
+
+- 周视图在 `week.js`，通过 `renderWeekBoard(deps)` 注入 `ui/t/store/uiState/...`；`main.js` 的 `renderWeekBoard()` 只是组装 deps。
+- 改动周视图时必须同步：`tests/plugin.test.mjs` 的 import 重写、`tools/package.mjs` 的 RUNTIME、`tools/host-smoke` 的文件列表。
+- 不要在 `week.js` 里 import `octopus` 或 `core.js`；保持纯 UI + deps，方便测试和后续再拆。
+
 ## 标签、阻塞与计时（v0.10）
 
 - `tags` 最多 8 个、长度 ≤24、去重（不区分大小写）、自动去掉前导 `#`；只用 `normalizeTags`（内部）与 `updateTask`/`addTask`，不要手写清洗。

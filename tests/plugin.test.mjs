@@ -20,7 +20,8 @@ async function loadPlugin() {
     .replace("from 'octopus'", "from '../mock-octopus.mjs'")
     .replace("from './core.js'", "from '../../core.js'")
     .replace("from './portability.js'", "from '../../portability.js'")
-    .replace("from './tapd.js'", "from '../../tapd.js'");
+    .replace("from './tapd.js'", "from '../../tapd.js'")
+    .replace("from './week.js'", "from '../../week.js'");
   const file = path.join(tmp, `plugin-${seq}.mjs`);
   await writeFile(file, patched, 'utf8');
   return import(`${pathToFileURL(file).href}?v=${seq}`);
@@ -115,6 +116,7 @@ test('activation registers the board, panel, sidebar, commands, tools and a stat
     'mrsealhh.todo.tools.autopilot',
     'mrsealhh.todo.tools.claim',
     'mrsealhh.todo.tools.complete',
+    'mrsealhh.todo.tools.digest',
     'mrsealhh.todo.tools.dispatch',
     'mrsealhh.todo.tools.list',
     'mrsealhh.todo.tools.projects',
@@ -990,4 +992,63 @@ test('week view shows seven days, tasks and toggles back', async () => {
   assert.ok(back);
   await back.p.onClick();
   assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('今天'));
+});
+
+test('TAPD import pages through the story list', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await host.config.set('mrsealhh.todo.tapdWorkspaceId', 'ws1');
+  host.fixtures.secretCookie = 'dsc-token=abc';
+  const story = (id, title) => ({ Story: { id, name: title, status: 'planning', current_owner: '张三' } });
+  host.fixtures.tapdPages = [
+    { data: { total_count: 3, page: 1, stories_list: [story('1', '一'), story('2', '二')] } },
+    { data: { total_count: 3, page: 2, stories_list: [story('3', '三')] } },
+  ];
+  await plugin.activate(ctx);
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  await findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '从 TAPD 导入需求').p.onClick();
+  await settle(200);
+  const dialog = host.calls.dialogTree;
+  for (const title of ['一', '二', '三']) {
+    assert.ok(texts(dialog).some(text => String(text).includes(title)), `page story ${title} is listed`);
+  }
+  await findButton(dialog, label => label === '导入到待办').p.onClick();
+  const list = payload(await tool('list').execute({ includeDone: true }));
+  assert.equal(list.count, 3);
+});
+
+test('TAPD re-import marks changed stories and updates in place', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await host.config.set('mrsealhh.todo.tapdWorkspaceId', 'ws1');
+  host.fixtures.secretCookie = 'dsc-token=abc';
+  const today = new Date().toISOString().slice(0, 10);
+  const data = hostStore([], []);
+  data.tasks.push({
+    id: 't1',
+    title: '旧标题',
+    projectId: 'inbox',
+    day: today,
+    external: { system: 'tapd', id: '101', url: 'https://www.tapd.cn/ws1/prong/stories/view/101', workspaceId: 'ws1', modified: '2026-12-01 10:00:00' },
+  });
+  ctx.__global.set('todo.data.v1', data);
+  host.fixtures.tapdJson = {
+    data: {
+      total_count: 1,
+      stories_list: [{ Story: { id: '101', name: '新标题', status: 'planning', current_owner: '张三', modified: '2026-12-05 10:00:00' } }],
+    },
+  };
+  await plugin.activate(ctx);
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  await findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '从 TAPD 导入需求').p.onClick();
+  await settle(200);
+  const dialog = host.calls.dialogTree;
+  assert.ok(texts(dialog).some(text => String(text).includes('有更新')), texts(dialog).join('|'));
+  await findButton(dialog, label => label === '导入到待办').p.onClick();
+
+  const list = payload(await tool('list').execute({ includeDone: true }));
+  assert.equal(list.count, 1);
+  assert.equal(list.tasks[0].title, '新标题');
 });

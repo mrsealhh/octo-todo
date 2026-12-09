@@ -76,6 +76,12 @@ Ids look like `t12` and stay stable. Always reuse the id returned by `todo_add` 
 4. Submit `todo_report({ id, summary, files, tests })` before the turn ends so the person can review.
 5. Never claim more than you can finish in this turn; leave the rest for the next round.
 
+## Daily digest
+
+- `todo_digest({ day })` returns a markdown summary (open/done, review, overdue, blocked, focus, queue,
+  planned vs capacity). Use it for the morning report instead of calling `todo_list` and counting by hand.
+- Send exactly what the tool returns (plus a short comment); do not invent numbers.
+
 ## Wrap-up
 
 1. `todo_list({ includeDone: true })` and report: done count, what is left, what is overdue.

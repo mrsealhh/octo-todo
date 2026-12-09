@@ -70,3 +70,8 @@ test('story links and notes point at the TAPD page', () => {
   assert.equal(dscTokenOf('a=1; dsc-token=abc%20def'), 'abc def');
   assert.deepEqual(buildStoryListBody({ workspaceId: 9, dscToken: 'x' }), { workspace_id: '9', page: 1, perpage: 50, dsc_token: 'x' });
 });
+
+test('stories keep their modified timestamp for incremental imports', () => {
+  const story = normalizeStory({ Story: { id: '9', name: 'X', modified: '2026-12-05 10:00:00' } });
+  assert.equal(story.modified, '2026-12-05 10:00:00');
+});

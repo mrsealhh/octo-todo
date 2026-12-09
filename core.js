@@ -261,6 +261,8 @@ export function createStore() {
       autopilot: { mode: 'off', limit: 2, strategy: 'random', maxPerAgent: 2, maxPerProject: 2 },
       capacityMinutes: 240,
       capacityGuard: true,
+      reminders: { enabled: true, time: '09:00', lastShownDay: '' },
+      tapdSync: { lastAt: 0, workspaceId: '' },
       views: [],
     },
   };
@@ -332,7 +334,16 @@ export function normalizeStore(raw) {
     },
     capacityMinutes: Math.max(0, Math.min(1440, toNumber(settings.capacityMinutes, 240))),
     capacityGuard: settings.capacityGuard !== false,
+    reminders: {
+      enabled: settings.reminders?.enabled !== false,
+      time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(settings.reminders?.time ?? '')) ? settings.reminders.time : '09:00',
+      lastShownDay: isValidDay(settings.reminders?.lastShownDay) ? settings.reminders.lastShownDay : '',
+    },
     views: normalizeViews(settings.views),
+    tapdSync: {
+      lastAt: Math.max(0, toNumber(settings.tapdSync?.lastAt, 0)),
+      workspaceId: toText(settings.tapdSync?.workspaceId),
+    },
   };
 
   const today = dayKey();
@@ -1242,6 +1253,7 @@ function normalizeExternal(raw) {
     url: toText(raw.url),
     workspaceId: toText(raw.workspaceId),
     title: toText(raw.title),
+    modified: toText(raw.modified),
   };
 }
 
@@ -1780,4 +1792,39 @@ export function pauseAllTimers(store, at = Date.now()) {
 
 export function runningTimerCount(store) {
   return store.tasks.filter(task => task.timerStartedAt).length;
+}
+
+// ---------------------------------------------------------------- reminders & digest
+
+/** Everything a daily reminder or a bot digest needs, in one shape. */
+export function dailyDigest(store, today = dayKey()) {
+  const stats = dayStats(store, today);
+  const capacity = capacityState(store, today);
+  return {
+    day: today,
+    stats,
+    capacity,
+    review: store.tasks.filter(task => task.dispatch?.state === 'review'),
+    blocked: store.tasks.filter(task => !task.done && task.blocked),
+    overdue: store.tasks.filter(task => !task.done && dueState(task, today).kind === 'overdue'),
+    focus: tasksOn(store, today, { filter: 'open' }).filter(task => task.focus),
+    queued: store.tasks.filter(task => task.dispatch?.state === 'queued' && !task.done),
+  };
+}
+
+/** "09:30" → minutes since midnight, or null. */
+export function parseClock(text) {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(text ?? '').trim());
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+/** True when the daily reminder is due and has not been shown today. */
+export function reminderDue(store, now = new Date()) {
+  const reminders = store.settings.reminders;
+  if (!reminders?.enabled) return false;
+  const today = dayKey(now);
+  if (reminders.lastShownDay === today) return false;
+  const target = parseClock(reminders.time);
+  if (target === null) return false;
+  return now.getHours() * 60 + now.getMinutes() >= target;
 }

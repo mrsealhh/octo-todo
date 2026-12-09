@@ -1,5 +1,7 @@
 # Octo Todo
 
+![tests](https://github.com/mrsealhh/octo-todo/actions/workflows/test.yml/badge.svg)
+
 一个给 Octopus 用的**个人每日待办面板**：每天只计划当天的事，每条待办映射到一个项目，带完成状态、截止日期和创建时间；杂活统一进默认项目「杂活」。TAPD 管需求，它管你今天真正要做的事。
 
 v0.2 起，待办可以**派发执行**：选一个 Agent，在本机 / 云主机 / SSH 项目里自动跑，执行完回传报告，你在待办里**复核通过或打回重做**；也支持 **CSV / Markdown / Excel / JSON 导入导出**。
@@ -17,6 +19,8 @@ v0.7 / v0.8 把「需求」和「工作区」接起来：待办项目可以**绑
 v0.9 让队列更可靠：重启后自动**修复中断的执行**；自动分配遵守**每 Agent / 每项目并发**与**项目绑定**，并说明队列为什么在等。
 
 v0.10 补齐日常手感：**标签**、**阻塞状态**（等待/等评审/被阻塞，自动执行自动跳过）、**实际计时**、**周视图 + 跨天拖拽/顺延**。
+
+v0.11 加上**每日提醒**、Bot 可调用的**日报摘要**（`todo_digest`）、TAPD **分页与增量导入**，并把周视图拆成独立模块 + CI/许可证/上架清单。
 
 v0.3 增加**执行池 + 随机分配**：把常用的项目 / 分支工作区 / Bot 配成一个池，一键把今天的待办随机分下去；开启自动执行后每次打开和每 15 分钟自动补位，Bot 也能通过 `todo_claim` 领取属于自己的任务。
 
@@ -46,6 +50,9 @@ v0.3 增加**执行池 + 随机分配**：把常用的项目 / 分支工作区 /
 - **标签与阻塞**：任务可加最多 8 个标签；状态分「等待别人 / 等评审 / 被阻塞」，阻塞任务不会被自动执行。
 - **实际计时**：开始/暂停计时，行内显示已用时间；完成时自动停表，容量行显示「实际」。
 - **周视图**：7 天一览，拖拽任务到别的日期即可顺延；点日期进入当天。
+- **每日提醒**：设置里开启并填时间（默认 09:00），到点用系统通知提醒今日概览（待办/待复核/容量/逾期），每天一次。
+- **Bot 日报**：`todo_digest` 返回一份 Markdown 摘要，Bot 定时任务可直接取用并发到 IM。
+- **TAPD 增量**：最多翻 4 页（200 条），按 `modified` 标记「有更新」并原地更新，不重复建。
 - **执行恢复**：启动时对账 `sessions.list()`，会话消失的「执行中」标为中断，空闲会话转为待复核。
 - **并发与绑定排队**：每 Agent / 每项目并发上限（默认 2），绑定项目的任务只挑绑定目标；队列行显示等待原因。
 - **派发执行**：给任务选 Agent + 项目（本机 / 云主机 / SSH），Agent 完成后用 `todo_report` 交报告；
@@ -66,7 +73,7 @@ v0.3 增加**执行池 + 随机分配**：把常用的项目 / 分支工作区 /
 
 ## 安装
 
-**从文件安装**：设置 → 插件 → 从文件安装，选择 `mrsealhh.todo-0.10.0.octoplugin`。
+**从文件安装**：设置 → 插件 → 从文件安装，选择 `mrsealhh.todo-0.11.0.octoplugin`。
 安装后在同一个页面**启用**插件。会请求：工作区写入、读取项目列表、启动 Agent、读写 Agent 会话（用于派发与取消）、
 `@mention` 上下文、MCP 工具。导入导出用的文件是你自己选的，选完即授权，不需要额外文件权限。
 
@@ -209,15 +216,18 @@ Bot 侧的典型用法：`todo_autopilot({ count: 2 })` 主持一轮随机分配
 ## 开发
 
 ```bash
-node --check main.js
-node --test tests/core.test.mjs tests/plugin.test.mjs
+node --check main.js core.js portability.js tapd.js week.js
+node --test tests/core.test.mjs tests/portability.test.mjs tests/tapd.test.mjs tests/plugin.test.mjs
 node tools/package.mjs
 ```
+
+GitHub Actions 会跑同样的测试（`.github/workflows/test.yml`）。
 
 - `core.js`：纯数据逻辑（日期、排序、顺延、项目、统计、执行状态机、导入计划），可在 Node 里直接测试。
 - `portability.js`：CSV / Markdown / JSON / XLSX 读写（自带的 zip 与 DEFLATE 解压，无第三方依赖）。
 - `main.js`：视图/面板/命令/MCP 工具/上下文引用，全部用宿主 `octopus` ES 模块 API。
 - `docs/design.md`：产品调研、信息架构、数据模型、交互与视觉规范。
+- `CHANGELOG.md`：版本记录；`docs/marketplace.md`：上架文案、权限风险与截图清单。
 - `skills/todo-planner/SKILL.md`：给 Agent 的每日计划流程。
 
 ## 设计原则
