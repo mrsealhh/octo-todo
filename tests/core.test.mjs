@@ -5,9 +5,15 @@ import {
   PRIORITIES,
   acceptRun,
   addDays,
-  applyImport,
+  addPoolTarget,
   addProject,
   addTask,
+  applyAssignments,
+  applyImport,
+  assignTask,
+  attachRunSession,
+  autopilotCandidates,
+  busyWorkspaces,
   countByProject,
   createdLabel,
   createStore,
@@ -18,32 +24,40 @@ import {
   deleteTask,
   dueState,
   duplicateTask,
+  finishRun,
   formatFullDate,
   formatMonthDay,
   groupByProject,
+  isRunning,
+  isWaitingReview,
   normalizeStore,
   overdueByDue,
+  pickPoolTarget,
+  planAssignments,
   planImport,
-  relativeDayLabel,
-  reorderTask,
+  poolSummary,
+  poolTargets,
+  queuedAgentTasks,
   rejectRun,
+  relativeDayLabel,
+  removePoolTarget,
+  reorderTask,
   rollover,
   rolloverCandidates,
+  runLabel,
+  runningTaskCount,
   setDefaultProject,
   setProjectColor,
   setTaskDone,
   sortTasks,
   startRun,
   submitReport,
-  attachRunSession,
-  finishRun,
-  runLabel,
-  isRunning,
-  isWaitingReview,
   summarize,
   taskById,
   tasksOn,
   toAgentJson,
+  updateDispatch,
+  updatePoolTarget,
   updateTask,
   weekDays,
   weekdayIndex,
@@ -425,4 +439,206 @@ test('planImport can refuse to create missing projects', () => {
   applyImport(store, plan);
   assert.equal(store.projects.length, 1);
   assert.equal(store.tasks[0].projectId, 'inbox');
+});
+
+// ---------------------------------------------------------------- dispatch pool
+
+function poolStore() {
+  const store = createStore();
+  addPoolTarget(store, { name: 'A · opencode', agentId: 'opencode', agentName: 'OpenCode', projectId: 'p1', projectName: 'A' });
+  addPoolTarget(store, { name: 'B · claude', agentId: 'claude', agentName: 'Claude', projectId: 'p2', projectName: 'B', weight: 3 });
+  return store;
+}
+
+test('pool targets normalize, toggle and delete', () => {
+  const store = poolStore();
+  assert.equal(poolTargets(store).length, 2);
+  const first = store.settings.pool[0];
+  updatePoolTarget(store, first.id, { enabled: false, weight: 9 });
+  assert.equal(poolTargets(store).length, 1, 'disabled targets leave the active set');
+  assert.equal(poolTargets(store, { includeDisabled: true }).length, 2);
+  assert.equal(poolTargets(store, { includeDisabled: true }).find(item => item.id === first.id).weight, 9);
+  assert.equal(removePoolTarget(store, first.id), true);
+  assert.equal(poolTargets(store, { includeDisabled: true }).length, 1);
+  assert.equal(poolSummary(store).enabled, 1);
+});
+
+test('random picks respect weights and skip a busy workspace', () => {
+  const store = poolStore();
+  const first = store.settings.pool[0];
+  const other = store.settings.pool[1];
+  assert.equal(pickPoolTarget(store, { rng: () => 0 }).id, first.id);
+  assert.equal(pickPoolTarget(store, { rng: () => 0.99 }).id, other.id, 'weight 3 dominates the tail');
+
+  const running = addTask(store, { title: 'running', day: TODAY });
+  updateDispatch(store, running.id, { state: 'running', projectId: 'p1' });
+  assert.equal(pickPoolTarget(store, { rng: () => 0 }).id, other.id, 'the running project is skipped');
+});
+
+test('leastBusy and roundRobin are deterministic', () => {
+  const store = poolStore();
+  const [first, second] = store.settings.pool;
+  const busy = addTask(store, { title: 'busy', day: TODAY });
+  updateDispatch(store, busy.id, { state: 'running', projectId: 'p1' });
+  assert.equal(pickPoolTarget(store, { strategy: 'leastBusy' }).id, second.id);
+
+  updateDispatch(store, busy.id, { state: 'none' });
+  store.settings.assignCursor = 0;
+  assert.equal(pickPoolTarget(store, { strategy: 'roundRobin' }).id, first.id);
+  assert.equal(pickPoolTarget(store, { strategy: 'roundRobin' }).id, second.id);
+  assert.equal(store.settings.assignCursor, 2);
+  pickPoolTarget(store, { strategy: 'roundRobin', dryRun: true });
+  assert.equal(store.settings.assignCursor, 2, 'a preview does not advance the cursor');
+});
+
+test('planAssignments spreads one task per target', () => {
+  const store = poolStore();
+  const tasks = ['one', 'two', 'three'].map(title => addTask(store, { title, day: TODAY }));
+  const plan = planAssignments(store, tasks, { strategy: 'random', rng: () => 0, dryRun: true });
+  assert.equal(plan.pairs.length, 2);
+  assert.equal(plan.unassigned.length, 1);
+  assert.notEqual(plan.pairs[0].target.id, plan.pairs[1].target.id);
+});
+
+test('assignTask preconfigures the dispatch target and queues it', () => {
+  const store = poolStore();
+  const task = addTask(store, { title: 'A', day: TODAY });
+  const target = store.settings.pool[1];
+  assignTask(store, task.id, target, 'random');
+  assert.equal(task.dispatch.state, 'queued');
+  assert.equal(task.dispatch.projectId, 'p2');
+  assert.equal(task.dispatch.agentId, 'claude');
+  assert.equal(task.dispatch.assignment.name, 'B · claude');
+  assert.equal(runLabel(task).text, '等待触发');
+});
+
+test('bot targets queue for claim instead of launching', () => {
+  const store = poolStore();
+  addPoolTarget(store, { kind: 'bot', name: 'Bot · Octopus', botId: 'bot-1', botName: 'Octopus' });
+  const task = addTask(store, { title: 'bot work', day: TODAY });
+  const bot = store.settings.pool.find(entry => entry.kind === 'bot');
+  assignTask(store, task.id, bot, 'random');
+  assert.equal(task.dispatch.botId, 'bot-1');
+  assert.equal(task.dispatch.state, 'queued');
+  assert.equal(queuedAgentTasks(store).length, 0, 'bot targets are not agent launches');
+});
+
+test('autopilot candidates are today’s open, not running, not accepted', () => {
+  const store = createStore();
+  const fresh = addTask(store, { title: 'fresh', day: TODAY, focus: true });
+  addTask(store, { title: 'tomorrow', day: addDays(TODAY, 1) });
+  const accepted = addTask(store, { title: 'accepted', day: TODAY });
+  updateDispatch(store, accepted.id, { state: 'accepted' });
+  const running = addTask(store, { title: 'running', day: TODAY });
+  updateDispatch(store, running.id, { state: 'running' });
+  const done = addTask(store, { title: 'done', day: TODAY });
+  setTaskDone(store, done.id, true);
+  const candidates = autopilotCandidates(store, TODAY);
+  assert.deepEqual(candidates.map(task => task.id), [fresh.id], 'focus first, only today, only open');
+  assert.equal(runningTaskCount(store), 1);
+  assert.ok(busyWorkspaces(store).has('|'), 'a running task without workspace marks the project root busy');
+});
+
+test('the pool only keeps usable targets and normalizes settings', () => {
+  const store = createStore();
+  const agent = addPoolTarget(store, {
+    agentId: 'opencode', agentName: 'OpenCode', projectId: 'p1', projectName: 'repo', deviceKey: 'local', workspacePath: '/w/wt1', weight: 3,
+  });
+  const bot = addPoolTarget(store, { kind: 'bot', botId: 'bot-1', botName: 'Octopus' });
+  assert.equal(addPoolTarget(store, { agentId: 'x' }), null, 'agent targets need a project');
+  assert.equal(store.settings.pool.length, 2, 'invalid targets are not added');
+  const normalized = normalizeStore(store);
+  assert.equal(normalized.settings.pool.length, 2, 'agent without a project is dropped');
+  assert.equal(normalized.settings.pool[0].weight, 3);
+  assert.equal(normalized.settings.pool[0].workspacePath, '/w/wt1');
+  assert.equal(normalized.settings.pool[1].kind, 'bot');
+  assert.equal(poolTargets(normalized).length, 2);
+  updatePoolTarget(normalized, agent.id, { enabled: false });
+  assert.equal(poolTargets(normalized).length, 1, 'disabled targets are skipped');
+  assert.equal(removePoolTarget(normalized, bot.id), true);
+  assert.equal(normalized.settings.pool.length, 1);
+});
+
+test('random picks respect weights and round-robin walks the list', () => {
+  const store = createStore();
+  const a = addPoolTarget(store, { agentId: 'a1', projectId: 'p1', projectName: 'a', weight: 1 });
+  const b = addPoolTarget(store, { agentId: 'a2', projectId: 'p2', projectName: 'b', weight: 3 });
+  const pick = value => pickPoolTarget(store, { strategy: 'random', rng: () => value });
+  assert.equal(pick(0).id, a.id);
+  assert.equal(pick(0.4).id, b.id);
+  assert.equal(pick(0.99).id, b.id);
+
+  store.settings.assignCursor = 0;
+  assert.equal(pickPoolTarget(store, { strategy: 'roundRobin' }).id, a.id);
+  assert.equal(pickPoolTarget(store, { strategy: 'roundRobin' }).id, b.id);
+  assert.equal(pickPoolTarget(store, { strategy: 'roundRobin', dryRun: true }).id, a.id);
+  assert.equal(store.settings.assignCursor, 2, 'dry runs do not advance the cursor');
+});
+
+test('leastBusy prefers the target with fewer running tasks', () => {
+  const store = createStore();
+  const a = addPoolTarget(store, { agentId: 'a1', projectId: 'p1', projectName: 'a', workspacePath: '/w/a' });
+  const b = addPoolTarget(store, { agentId: 'a2', projectId: 'p2', projectName: 'b', workspacePath: '/w/b' });
+  const running = addTask(store, { title: 'busy', day: TODAY });
+  updateDispatch(store, running.id, { state: 'running', projectId: 'p1', workspacePath: '/w/a' });
+  assert.equal(runningTaskCount(store), 1);
+  assert.ok(busyWorkspaces(store).has('p1|/w/a'));
+  const target = pickPoolTarget(store, { strategy: 'leastBusy' });
+  assert.equal(target.id, b.id);
+  // A target whose workspace is already running is never picked.
+  assert.equal(pickPoolTarget(store, { strategy: 'random', excludeIds: [b.id] }), null);
+});
+
+test('planAssignments spreads tasks and leaves the rest unassigned', () => {
+  const store = createStore();
+  addPoolTarget(store, { agentId: 'a1', projectId: 'p1', projectName: 'a' });
+  addPoolTarget(store, { agentId: 'a2', projectId: 'p2', projectName: 'b' });
+  const tasks = ['A', 'B', 'C'].map(title => addTask(store, { title, day: TODAY }));
+  const plan = planAssignments(store, tasks, { strategy: 'random', rng: () => 0.1 });
+  assert.equal(plan.pairs.length, 2);
+  assert.equal(plan.unassigned.length, 1);
+  assert.notEqual(plan.pairs[0].target.id, plan.pairs[1].target.id, 'two tasks never share one target in a plan');
+});
+
+test('assignTask writes the target and queues the task', () => {
+  const store = createStore();
+  const target = addPoolTarget(store, {
+    agentId: 'opencode', agentName: 'OpenCode', projectId: 'p1', projectName: 'repo', deviceKey: 'local', workspacePath: '/w/wt1',
+  });
+  const task = addTask(store, { title: 'A', day: TODAY });
+  assignTask(store, task.id, target, 'random');
+  assert.equal(task.dispatch.state, 'queued');
+  assert.equal(task.dispatch.projectId, 'p1');
+  assert.equal(task.dispatch.agentId, 'opencode');
+  assert.equal(task.dispatch.workspacePath, '/w/wt1');
+  assert.equal(task.dispatch.assignment.name, target.name);
+  assert.equal(task.dispatch.assignment.strategy, 'random');
+  assert.equal(queuedAgentTasks(store, TODAY).length, 1);
+  assert.equal(runLabel(task).text, '等待触发');
+
+  const bot = addPoolTarget(store, { kind: 'bot', botId: 'bot-1', botName: 'Octopus' });
+  const second = addTask(store, { title: 'B', day: TODAY });
+  assignTask(store, second.id, bot, 'manual');
+  assert.equal(second.dispatch.state, 'queued');
+  assert.equal(second.dispatch.botId, 'bot-1');
+  assert.equal(queuedAgentTasks(store, TODAY).length, 1, 'bot tasks wait for the bot, not the launcher');
+  applyAssignments(store, [{ taskId: second.id, target }], 'manual');
+  assert.equal(second.dispatch.botId, '', 're-assigning to an agent clears the bot handoff');
+});
+
+test('autopilot candidates are open, unclaimed and on the day', () => {
+  const store = createStore();
+  const ready = addTask(store, { title: 'ready', day: TODAY });
+  const running = addTask(store, { title: 'running', day: TODAY });
+  updateDispatch(store, running.id, { state: 'running' });
+  const accepted = addTask(store, { title: 'accepted', day: TODAY });
+  updateDispatch(store, accepted.id, { state: 'accepted' });
+  const done = addTask(store, { title: 'done', day: TODAY });
+  setTaskDone(store, done.id, true);
+  addTask(store, { title: 'tomorrow', day: addDays(TODAY, 1) });
+  const focus = addTask(store, { title: 'focus', day: TODAY, focus: true });
+  const candidates = autopilotCandidates(store, TODAY);
+  assert.deepEqual(candidates.map(task => task.title), ['focus', 'ready']);
+  assert.equal(candidates[0].id, focus.id);
+  assert.equal(ready.dispatch.state, 'none');
 });

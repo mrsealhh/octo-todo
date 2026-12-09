@@ -110,6 +110,8 @@ test('activation registers the board, panel, sidebar, commands, tools and a stat
   ]);
   assert.deepEqual([...host.calls.tools.keys()].sort(), [
     'mrsealhh.todo.tools.add',
+    'mrsealhh.todo.tools.autopilot',
+    'mrsealhh.todo.tools.claim',
     'mrsealhh.todo.tools.complete',
     'mrsealhh.todo.tools.dispatch',
     'mrsealhh.todo.tools.list',
@@ -441,4 +443,211 @@ test('the data dialog imports CSV rows and exports the current day', async () =>
   const mdDialog = host.calls.dialogTree;
   assert.ok(mdDialog, 'dialog is still rendered after export');
   assert.ok(day.length === 10);
+});
+
+function findNode(tree, match) {
+  let found = null;
+  const walk = node => {
+    if (found || !node || typeof node !== 'object') return;
+    if (match(node)) { found = node; return; }
+    for (const child of node.c ?? []) walk(child);
+  };
+  walk(tree);
+  return found;
+}
+
+async function settle(ms = 20) {
+  await new Promise(resolve => setTimeout(resolve, ms));
+}
+
+test('the pool seeds from projects and autopilot assigns + launches', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [
+    { id: 'p1', name: 'backend', path: '/tmp/backend', deviceKey: 'local', locationKind: 'local', workspaces: [] },
+    { id: 'p2', name: 'frontend', path: '/tmp/frontend', deviceKey: 'cloud-1', locationKind: 'remote', remoteHost: 'cloud-1', workspaces: [] },
+  ];
+  host.fixtures.agents = [
+    { id: 'opencode', name: 'OpenCode', installed: true },
+    { id: 'claude', name: 'Claude', installed: true },
+  ];
+  host.fixtures.currentProjectId = 'p1';
+
+  const board = renderView(plugin, 'mrsealhh.todo.board');
+  const poolButton = findNode(board, node => node.t === 'IconButton' && node.p?.icon === 'lucide:layers' && /执行池/.test(String(node.p?.tooltip ?? '')));
+  assert.ok(poolButton, 'the board exposes the pool button');
+  await poolButton.p.onClick();
+  await settle();
+
+  const seed = findButton(host.calls.dialogTree, label => label.startsWith('从项目生成'));
+  assert.ok(seed, 'the pool dialog offers seeding');
+  await seed.p.onClick();
+  await settle();
+  assert.ok(texts(host.calls.dialogTree).some(text => text.includes('backend')), 'seeded targets are listed');
+
+  const first = payload(await tool('add').execute({ title: '修导出' }));
+  const second = payload(await tool('add').execute({ title: '改样式' }));
+  const result = payload(await tool('autopilot').execute({ count: 2, strategy: 'random' }));
+
+  assert.equal(result.assigned.length, 2, JSON.stringify(result));
+  assert.equal(host.calls.launches.length, 2);
+  const ids = host.calls.launches.map(call => call.agentId);
+  assert.ok(ids.every(id => id === 'opencode'));
+  const projects = host.calls.launches.map(call => call.options.workingDirectory);
+  assert.deepEqual([...new Set(projects)].sort(), ['/tmp/backend', '/tmp/frontend']);
+  const tasks = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(tasks.filter(text => text === '执行中').length >= 1);
+  assert.ok([first, second].length === 2);
+});
+
+test('bot claims queued work and starts it in the assigned project', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [{ id: 'p1', name: 'backend', path: '/tmp/backend', deviceKey: 'local', locationKind: 'local', workspaces: [] }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.bots = [{ id: 'bot-1', name: 'Octopus', paused: false }];
+  host.fixtures.currentProjectId = 'p1';
+
+  // Seed the agent target, then add the bot target from the same dialog.
+  const board = renderView(plugin, 'mrsealhh.todo.board');
+  const poolButton = findNode(board, node => node.t === 'IconButton' && /执行池/.test(String(node.p?.tooltip ?? '')));
+  await poolButton.p.onClick();
+  await settle();
+  await findButton(host.calls.dialogTree, label => label.startsWith('从项目生成')).p.onClick();
+  await settle();
+  const addBot = findButton(host.calls.dialogTree, label => label === '添加 Bot');
+  assert.ok(addBot);
+  await addBot.p.onClick();
+  await settle();
+
+  const added = payload(await tool('add').execute({ title: '交给 Bot 的活' }));
+  const claimed = payload(await tool('claim').execute({ bot: 'Octopus', count: 1 }));
+  assert.equal(claimed.count, 1);
+  assert.equal(claimed.tasks[0].id, added.task.id);
+  assert.match(claimed.tasks[0].brief, /todo_report/);
+
+  const dispatched = payload(await tool('dispatch').execute({ id: added.task.id }));
+  assert.equal(dispatched.results[0].ok, true);
+  assert.equal(host.calls.launches.length, 1);
+  assert.equal(host.calls.launches[0].options.workingDirectory, '/tmp/backend');
+  const all = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(all.includes('执行中'));
+});
+
+// ---------------------------------------------------------------- pool assignment
+
+function hostStore(tasks = [], pool = []) {
+  return {
+    version: 1,
+    seq: 100,
+    projects: [{ id: 'inbox', name: '杂活', color: 'secondary', order: 0, system: true }],
+    tasks,
+    settings: {
+      defaultProjectId: 'inbox',
+      showCompleted: true,
+      rollover: 'ask',
+      lastOpenedDay: '',
+      dismissedRollover: '',
+      pool,
+      assignCursor: 0,
+      autopilot: { mode: 'off', limit: 2, strategy: 'random' },
+    },
+  };
+}
+
+function poolAgent(projectId, name, extra = {}) {
+  return {
+    id: `d-${projectId}`,
+    kind: 'agent',
+    name,
+    agentId: 'opencode',
+    agentName: 'OpenCode',
+    projectId,
+    projectName: name,
+    deviceKey: 'local',
+    workspacePath: '',
+    weight: 1,
+    enabled: true,
+    ...extra,
+  };
+}
+
+test('todo_autopilot assigns and starts runs within the concurrency limit', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  ctx.__global.set('todo.data.v1', hostStore(
+    [
+      { id: 't1', title: 'A', day: new Date().toISOString().slice(0, 10), projectId: 'inbox' },
+      { id: 't2', title: 'B', day: new Date().toISOString().slice(0, 10), projectId: 'inbox' },
+    ],
+    [poolAgent('p1', 'repo-a'), poolAgent('p2', 'repo-b')],
+  ));
+  host.fixtures.projects = [
+    { id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' },
+    { id: 'p2', name: 'repo-b', path: '/tmp/b', deviceKey: 'local', locationKind: 'local' },
+  ];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  await plugin.activate(ctx);
+
+  const first = payload(await tool('autopilot').execute({ count: 1 }));
+  assert.equal(first.assigned.length, 1);
+  assert.equal(first.launched.length, 1);
+  assert.equal(first.launched[0].ok, true);
+  assert.equal(host.calls.launches.length, 1);
+  assert.match(host.calls.launches[0].options.prompt, /todo_report/);
+
+  const second = payload(await tool('autopilot').execute({ count: 2 }));
+  assert.equal(host.calls.launches.length, 2);
+  assert.ok(second.assigned.length >= 0);
+});
+
+test('a bot target queues work, todo_claim hands out the brief, todo_dispatch runs it', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  const bot = { id: 'd-bot', kind: 'bot', name: 'Bot · Octopus', botId: 'bot-1', botName: 'Octopus', weight: 1, enabled: true };
+  ctx.__global.set('todo.data.v1', hostStore(
+    [{ id: 't1', title: '交给 Bot 的活', day: new Date().toISOString().slice(0, 10), projectId: 'inbox' }],
+    [bot],
+  ));
+  host.fixtures.bots = [{ id: 'bot-1', name: 'Octopus', paused: false, current: true }];
+  host.fixtures.projects = [{ id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  await plugin.activate(ctx);
+
+  const distributed = payload(await tool('autopilot').execute({ count: 1 }));
+  assert.equal(distributed.assigned.length, 1);
+  assert.equal(distributed.queued.length, 1);
+  assert.equal(host.calls.launches.length, 0, 'bot targets do not launch an agent');
+
+  const claimed = payload(await tool('claim').execute({ bot: 'Octopus', count: 1 }));
+  assert.equal(claimed.bot, 'Octopus');
+  assert.equal(claimed.tasks.length, 1);
+  assert.equal(claimed.tasks[0].title, '交给 Bot 的活');
+  assert.match(claimed.tasks[0].brief, /todo_report/);
+
+  const dispatched = payload(await tool('dispatch').execute({ id: claimed.tasks[0].id, agent: 'opencode', project: 'repo-a' }));
+  assert.equal(dispatched.results[0].ok, true);
+  assert.equal(host.calls.launches.length, 1);
+  assert.match(host.calls.launches[0].options.prompt, /交给 Bot 的活/);
+});
+
+test('autopilot dryRun plans without assigning or launching', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  ctx.__global.set('todo.data.v1', hostStore(
+    [{ id: 't1', title: 'A', day: new Date().toISOString().slice(0, 10), projectId: 'inbox' }],
+    [poolAgent('p1', 'repo-a')],
+  ));
+  host.fixtures.projects = [{ id: 'p1', name: 'repo-a', path: '/tmp/a', deviceKey: 'local', locationKind: 'local' }];
+  await plugin.activate(ctx);
+
+  const preview = payload(await tool('autopilot').execute({ count: 2, dryRun: true }));
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.assigned.length, 1);
+  assert.equal(host.calls.launches.length, 0);
+  const board = texts(renderView(plugin, 'mrsealhh.todo.board'));
+  assert.ok(board.includes('A'));
+  assert.ok(!board.some(text => String(text).includes('repo-a')), 'a dry run leaves the task unassigned');
 });

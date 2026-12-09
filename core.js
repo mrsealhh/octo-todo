@@ -17,6 +17,9 @@ export const PRIORITIES = [
 /** Lifecycle of an automated run attached to a task. */
 export const RUN_STATES = ['none', 'queued', 'running', 'review', 'accepted', 'rework', 'failed'];
 
+/** How a task is matched to one entry of the dispatch pool. */
+export const ASSIGN_STRATEGIES = ['random', 'leastBusy', 'roundRobin', 'manual'];
+
 export function emptyDispatch() {
   return {
     state: 'none',
@@ -28,6 +31,10 @@ export function emptyDispatch() {
     deviceKey: '',
     model: '',
     prompt: '',
+    workspacePath: '',
+    assignment: null,
+    botId: '',
+    botName: '',
     sessionId: '',
     attempts: 0,
     startedAt: 0,
@@ -57,6 +64,19 @@ function normalizeDispatch(raw) {
     deviceKey: toText(raw.deviceKey),
     model: toText(raw.model),
     prompt: toText(raw.prompt),
+    workspacePath: toText(raw.workspacePath),
+    botId: toText(raw.botId),
+    botName: toText(raw.botName),
+    botId: toText(raw.botId),
+    botName: toText(raw.botName),
+    assignment: raw.assignment && typeof raw.assignment === 'object'
+      ? {
+        poolId: toText(raw.assignment.poolId),
+        name: toText(raw.assignment.name),
+        strategy: toText(raw.assignment.strategy),
+        at: toNumber(raw.assignment.at, 0),
+      }
+      : null,
     sessionId: toText(raw.sessionId),
     attempts: Math.max(0, toNumber(raw.attempts, 0)),
     startedAt: toNumber(raw.startedAt, 0),
@@ -217,6 +237,9 @@ export function createStore() {
       rollover: 'ask', // ask | auto | off
       lastOpenedDay: '',
       dismissedRollover: '',
+      pool: [],
+      assignCursor: 0,
+      autopilot: { mode: 'off', limit: 2, strategy: 'random' },
     },
   };
 }
@@ -273,6 +296,13 @@ export function normalizeStore(raw) {
     rollover: ['ask', 'auto', 'off'].includes(settings.rollover) ? settings.rollover : 'ask',
     lastOpenedDay: isValidDay(settings.lastOpenedDay) ? settings.lastOpenedDay : '',
     dismissedRollover: isValidDay(settings.dismissedRollover) ? settings.dismissedRollover : '',
+    pool: normalizePool(settings.pool),
+    assignCursor: Math.max(0, toNumber(settings.assignCursor, 0)),
+    autopilot: {
+      mode: settings.autopilot?.mode === 'auto' ? 'auto' : 'off',
+      limit: Math.max(1, Math.min(10, toNumber(settings.autopilot?.limit, 2))),
+      strategy: ASSIGN_STRATEGIES.includes(settings.autopilot?.strategy) ? settings.autopilot.strategy : 'random',
+    },
   };
 
   const today = dayKey();
@@ -646,6 +676,8 @@ export function startRun(store, taskId, options = {}) {
     deviceKey: toText(options.deviceKey, previous.deviceKey),
     model: toText(options.model, previous.model),
     prompt: toText(options.prompt, previous.prompt),
+    workspacePath: toText(options.workspacePath, previous.workspacePath),
+    assignment: options.assignment === null ? null : (previous.assignment ?? null),
     sessionId: '',
     attempts: previous.attempts + 1,
     startedAt: Date.now(),
@@ -830,4 +862,241 @@ export function applyImport(store, plan) {
     created += 1;
   }
   return { created, updated };
+}
+
+// ---------------------------------------------------------------- dispatch pool
+
+export function emptyPoolTarget() {
+  return {
+    id: '',
+    kind: 'agent',
+    name: '',
+    agentId: '',
+    agentName: '',
+    projectId: '',
+    projectName: '',
+    deviceKey: '',
+    workspacePath: '',
+    model: '',
+    prompt: '',
+    weight: 1,
+    enabled: true,
+    botId: '',
+    botName: '',
+  };
+}
+
+function normalizePool(raw) {
+  const targets = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') continue;
+    const kind = item.kind === 'bot' ? 'bot' : 'agent';
+    const projectId = toText(item.projectId).trim();
+    const agentId = toText(item.agentId).trim();
+    const botId = toText(item.botId).trim();
+    if (kind === 'agent' && (!projectId || !agentId)) continue;
+    if (kind === 'bot' && !botId) continue;
+    let id = toText(item.id).trim();
+    if (!id || seen.has(id)) id = `d${targets.length + 1}${Date.now().toString(36).slice(-4)}`;
+    seen.add(id);
+    targets.push({
+      ...emptyPoolTarget(),
+      id,
+      kind,
+      name: toText(item.name).trim() || (kind === 'bot' ? botId : `${agentId} @ ${projectId}`),
+      agentId,
+      agentName: toText(item.agentName),
+      projectId,
+      projectName: toText(item.projectName),
+      deviceKey: toText(item.deviceKey, 'local'),
+      workspacePath: toText(item.workspacePath),
+      model: toText(item.model),
+      prompt: toText(item.prompt),
+      weight: Math.max(1, Math.min(20, toNumber(item.weight, 1))),
+      enabled: toBool(item.enabled, true),
+      botId,
+      botName: toText(item.botName),
+    });
+  }
+  return targets;
+}
+
+export function poolTargets(store, options = {}) {
+  const pool = store.settings.pool ?? [];
+  return options.includeDisabled ? pool : pool.filter(target => target.enabled !== false);
+}
+
+export function addPoolTarget(store, input = {}) {
+  const [target] = normalizePool([{ ...input, id: '' }]);
+  if (!target) return null;
+  target.id = `d${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`;
+  store.settings.pool = [...(store.settings.pool ?? []), target];
+  return target;
+}
+
+export function updatePoolTarget(store, targetId, patch = {}) {
+  const target = (store.settings.pool ?? []).find(entry => entry.id === targetId);
+  if (!target) return null;
+  const merged = normalizePool([{ ...target, ...patch, id: target.id }]);
+  if (!merged.length) return null;
+  store.settings.pool = store.settings.pool.map(entry => (entry.id === targetId ? merged[0] : entry));
+  return merged[0];
+}
+
+export function removePoolTarget(store, targetId) {
+  const before = (store.settings.pool ?? []).length;
+  store.settings.pool = (store.settings.pool ?? []).filter(entry => entry.id !== targetId);
+  return store.settings.pool.length !== before;
+}
+
+export function runningTasks(store) {
+  return store.tasks.filter(task => task.dispatch?.state === 'running');
+}
+
+export function runningTaskCount(store) {
+  return runningTasks(store).length;
+}
+
+/** projectId|workspacePath of every running task, so parallel runs do not share a directory. */
+export function busyWorkspaces(store) {
+  const busy = new Set();
+  for (const task of runningTasks(store)) {
+    busy.add(`${task.dispatch?.projectId ?? ''}|${task.dispatch?.workspacePath ?? ''}`);
+  }
+  return busy;
+}
+
+function targetBusyCount(store, target) {
+  return runningTasks(store).filter(task => task.dispatch?.projectId === target.projectId
+    && (task.dispatch?.workspacePath ?? '') === (target.workspacePath ?? '')).length;
+}
+
+function eligibleTargets(store, options = {}) {
+  const excludedIds = new Set(options.excludeIds ?? []);
+  const busy = options.excludeBusy === false ? new Set() : busyWorkspaces(store);
+  return poolTargets(store).filter(target => {
+    if (excludedIds.has(target.id)) return false;
+    if (target.kind === 'bot') return true;
+    if (!target.projectId || !target.agentId) return false;
+    const key = `${target.projectId}|${target.workspacePath ?? ''}`;
+    return !busy.has(key);
+  });
+}
+
+function pickWeighted(targets, random) {
+  const total = targets.reduce((sum, target) => sum + Math.max(1, target.weight ?? 1), 0);
+  let roll = random() * total;
+  for (const target of targets) {
+    roll -= Math.max(1, target.weight ?? 1);
+    if (roll < 0) return target;
+  }
+  return targets[targets.length - 1];
+}
+
+/**
+ * One target for the next task. random (weighted, the default), leastBusy (fewest running tasks) or
+ * roundRobin (settings.assignCursor). Targets whose project directory is already running are skipped.
+ */
+export function pickPoolTarget(store, options = {}) {
+  const strategy = ASSIGN_STRATEGIES.includes(options.strategy) ? options.strategy : 'random';
+  const random = typeof options.rng === 'function' ? options.rng : Math.random;
+  const candidates = eligibleTargets(store, options);
+  if (!candidates.length) return null;
+
+  let target;
+  if (strategy === 'leastBusy') {
+    const scored = candidates.map(entry => ({ entry, busy: targetBusyCount(store, entry) }));
+    const least = Math.min(...scored.map(item => item.busy));
+    const pool = scored.filter(item => item.busy === least).map(item => item.entry);
+    target = pool[Math.floor(random() * pool.length) % pool.length];
+  } else if (strategy === 'roundRobin') {
+    const cursor = Math.max(0, toNumber(store.settings.assignCursor, 0)) % candidates.length;
+    target = candidates[cursor];
+    if (options.dryRun !== true) store.settings.assignCursor = cursor + 1;
+  } else {
+    target = pickWeighted(candidates, random);
+  }
+  return target ? { ...target } : null;
+}
+
+/** Pairs tasks with targets without touching the store. */
+export function planAssignments(store, tasks, options = {}) {
+  const strategy = ASSIGN_STRATEGIES.includes(options.strategy) ? options.strategy : 'random';
+  const used = [];
+  const pairs = [];
+  for (const task of tasks) {
+    const target = pickPoolTarget(store, { strategy, rng: options.rng, excludeIds: used, dryRun: options.dryRun === true });
+    if (!target) break;
+    used.push(target.id);
+    pairs.push({ taskId: task.id, target });
+  }
+  const assigned = new Set(pairs.map(pair => pair.taskId));
+  return { strategy, pairs, unassigned: tasks.filter(task => !assigned.has(task.id)) };
+}
+
+export function assignTask(store, taskId, target, strategy = 'manual') {
+  const task = taskById(store, taskId);
+  if (!task || !target) return null;
+  const bot = target.kind === 'bot';
+  updateDispatch(store, taskId, {
+    state: 'queued',
+    trigger: bot ? 'bot' : 'manual',
+    agentId: target.agentId || '',
+    agentName: target.agentName || target.agentId || '',
+    projectId: target.projectId || '',
+    projectName: target.projectName || '',
+    deviceKey: target.deviceKey || '',
+    workspacePath: target.workspacePath || '',
+    model: target.model || '',
+    prompt: target.prompt || '',
+    botId: target.botId || '',
+    botName: target.botName || '',
+    assignment: { poolId: target.id, name: target.name, strategy, at: Date.now() },
+  });
+  return task.dispatch;
+}
+
+export function applyAssignments(store, pairs, strategy = 'manual') {
+  let count = 0;
+  for (const pair of pairs) {
+    if (assignTask(store, pair.taskId, pair.target, strategy)) count += 1;
+  }
+  return count;
+}
+
+/** Today's open tasks that no run has claimed yet, focus and overdue first. */
+export function autopilotCandidates(store, today = dayKey()) {
+  const tasks = store.tasks.filter(task => !task.done
+    && task.day === today
+    && task.dispatch?.state !== 'running'
+    && task.dispatch?.state !== 'accepted');
+  return tasks.sort((left, right) => {
+    if (left.focus !== right.focus) return left.focus ? -1 : 1;
+    const dueLeft = left.due || '9999-99-99';
+    const dueRight = right.due || '9999-99-99';
+    if (dueLeft !== dueRight) return dueLeft < dueRight ? -1 : 1;
+    return left.order - right.order;
+  });
+}
+
+/** Assigned agent tasks that are waiting for a launch (autopilot's second pass). */
+export function queuedAgentTasks(store, today = dayKey()) {
+  return store.tasks.filter(task => !task.done
+    && task.day === today
+    && task.dispatch?.state === 'queued'
+    && (!task.dispatch?.botId)
+    && task.dispatch?.agentId
+    && task.dispatch?.projectId)
+    .sort((left, right) => (left.dispatch?.assignment?.at ?? 0) - (right.dispatch?.assignment?.at ?? 0));
+}
+
+export function poolSummary(store) {
+  const pool = poolTargets(store, { includeDisabled: true });
+  return {
+    total: pool.length,
+    enabled: pool.filter(target => target.enabled !== false).length,
+    agents: pool.filter(target => target.kind !== 'bot').length,
+    bots: pool.filter(target => target.kind === 'bot').length,
+  };
 }

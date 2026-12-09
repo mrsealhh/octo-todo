@@ -34,6 +34,29 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 - 「通过」默认只验收（状态 accepted），需要完成任务时传 `complete: true`；打回必须带反馈并立刻重新执行。
 - Bot 触发 = MCP `todo_dispatch`（`trigger:'bot'`）；插件**不能**直接给 Bot 聊天发消息，这是宿主边界，不要伪造。
 
+## 执行池与随机分配（v0.3）
+
+- 池子在 `store.settings.pool`，目标字段见 `core.js` 的 `emptyPoolTarget()`；`kind` 只有 `agent` / `bot`。
+- 选择目标一律走 `pickPoolTarget()`（random 按 weight、leastBusy、roundRobin），不要自己写随机；`excludeIds` 保证一次计划里一个目标只接一条。
+- 正在运行的任务会占用 `projectId|workspacePath`，`busyWorkspaces()` 防止两个 Agent 在同一个 checkout 并发；工作区路径来自 `projects.all().workspaces`。
+- 分配只写 `task.dispatch` 的配置与 `assignment`，状态置 `queued`；真正启动仍走 `runTask()`（`workingDirectory = workspacePath || project.path`）。
+- Bot 目标不启动 Agent：任务留在 `queued`，等 Bot 调 `todo_claim` 拿到 brief 后自己 `todo_dispatch`。插件**不能**直接给 Bot 聊天发消息，别假装可以。
+- 自动执行（`settings.autopilot`）只在 `mode==='auto'` 时跑：启动 5 秒后一次 + 每 15 分钟一次；先补跑 `queuedAgentTasks`，再给 `autopilotCandidates` 分配，受 `limit - running` 约束。
+- 随机预览必须 `dryRun: true`：roundRobin 预览不能推进 `assignCursor`。
+- 改池子 UI 后记得 `commit()` + `invalidate()`；不要每改一个权重就 `persist()`（用 `saveSoon`）。
+
+## 执行池 / 随机分配（v0.3）
+
+- 执行池在 `store.settings.pool`（`core.js` 的 `addPoolTarget / updatePoolTarget / removePoolTarget / poolTargets`）；不要在 `main.js` 里直接改数组。
+- 目标两种：`agent`（必须 projectId + agentId，可选 `workspacePath` 指向项目分支工作区）和 `bot`（只登记 botId/botName，任务挂 `queued` 等 Bot 领取）。
+- 分配策略只在 `pickPoolTarget()` 里实现：`random`（按 weight）、`leastBusy`、`roundRobin`（`settings.assignCursor`）。预览必须传 `dryRun: true`，不要推进 cursor。
+- 同一个 `projectId + workspacePath` 同一时间只跑一个任务（`busyWorkspaces()`）；`planAssignments` 通过 `excludeIds` 保证一次分配不重复用目标。
+- 自动执行：`settings.autopilot = { mode, limit, strategy }`，由 `startAutopilotTimer()` 驱动；`runAutopilot()` 是唯一入口（定时器、对话框、MCP 工具都走它），**不要**另写一套派发循环。
+- `runAutopilot` 先启动已分配未启动的 `queuedAgentTasks`，再分配新的；并发上限按 `limit - runningTaskCount` 计算，Bot 目标不占执行槽。
+- Bot 串联：`todo_claim` 领取 `dispatch.botId` 匹配的 queued 任务（不够时领未分配的），返回 `buildBrief`；Bot 再用 `todo_dispatch` 启动。插件**不能**直接给 Bot 聊天发消息。
+- 运行配置在 manifest：`autopilot` / `autopilotLimit` / `autopilotStrategy` / `coordinatorBot`；设置对话框写 config 与 store 两处。
+- `bots.list()` 需要 `"bots": "read"`；失败要吞掉（返回空列表），不能阻塞面板。
+
 ## 导入导出
 
 - 列定义只在 `portability.js` 的 `COLUMNS` 里改；`taskToRow` 与 `headerRow` 自动跟随，测试会校验键顺序。

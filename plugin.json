@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "0.2.0",
-  "description": "A calm, day-first personal to-do board that can dispatch tasks to an agent in a local, cloud-host or SSH project, collect the run report, and let you accept or send the work back. Import/export CSV, Markdown, XLSX and JSON.",
+  "version": "0.3.0",
+  "description": "A day-first personal to-do board with dispatch to local/cloud/SSH projects, random assignment from a pool of projects, worktrees and bots, run reports for review, and CSV/Markdown/XLSX/JSON import-export.",
   "publisher": "mrsealhh",
   "license": "MIT",
   "icon": "lucide:list-todo",
@@ -30,7 +30,8 @@
     "mcp": {
       "tools": true
     },
-    "projects": "read"
+    "projects": "read",
+    "bots": "read"
   },
   "contributes": {
     "views": [
@@ -203,6 +204,58 @@
             "zh-CN": {
               "label": "默认执行项目",
               "description": "Octopus 项目 id；留空则使用派发对话框上次选择的项目。"
+            }
+          }
+        },
+        "mrsealhh.todo.autopilot": {
+          "type": "enum",
+          "options": [
+            "off",
+            "auto"
+          ],
+          "default": "off",
+          "label": "Automatically distribute today’s open tasks",
+          "localized": {
+            "zh-CN": {
+              "label": "自动随机分配今天的待办",
+              "description": "auto=启动时与每 15 分钟，从执行池随机分配并按并发上限启动。"
+            }
+          }
+        },
+        "mrsealhh.todo.autopilotLimit": {
+          "type": "number",
+          "default": 2,
+          "label": "Concurrent runs",
+          "localized": {
+            "zh-CN": {
+              "label": "并发执行上限"
+            }
+          }
+        },
+        "mrsealhh.todo.autopilotStrategy": {
+          "type": "enum",
+          "options": [
+            "random",
+            "leastBusy",
+            "roundRobin"
+          ],
+          "default": "random",
+          "label": "Assignment strategy",
+          "localized": {
+            "zh-CN": {
+              "label": "分配策略",
+              "description": "random=按权重随机；leastBusy=优先最闲；roundRobin=轮流。"
+            }
+          }
+        },
+        "mrsealhh.todo.coordinatorBot": {
+          "type": "string",
+          "default": "",
+          "label": "Coordinator bot (label only)",
+          "description": "Bot id used to label runs. Bots trigger work through the todo_autopilot MCP tool.",
+          "localized": {
+            "zh-CN": {
+              "label": "协调 Bot（仅标记）"
             }
           }
         }
@@ -466,6 +519,64 @@
             "summary"
           ]
         }
+      },
+      {
+        "id": "mrsealhh.todo.tools.autopilot",
+        "name": "todo_autopilot",
+        "description": "Assign today's open tasks from the configured dispatch pool (projects, worktrees, bots) and start the agent runs within the concurrency limit. Bots call this to run their daily round.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "number",
+              "description": "How many runs to start at most; defaults to the configured limit."
+            },
+            "strategy": {
+              "type": "string",
+              "enum": [
+                "random",
+                "leastBusy",
+                "roundRobin"
+              ],
+              "description": "Override the assignment strategy."
+            },
+            "dryRun": {
+              "type": "boolean",
+              "description": "Only return the plan, start nothing."
+            }
+          }
+        }
+      },
+      {
+        "id": "mrsealhh.todo.tools.claim",
+        "name": "todo_claim",
+        "description": "Claim the tasks assigned to this bot (or take unassigned ones) and return their briefs. Then call todo_dispatch with the ids to start them.",
+        "agents": [
+          "*"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "type": "string",
+              "description": "Bot id or name (from the dispatch pool or bots.list)."
+            },
+            "count": {
+              "type": "number",
+              "description": "How many tasks to claim; default 1."
+            },
+            "takeUnassigned": {
+              "type": "boolean",
+              "description": "Also take today’s unassigned tasks when fewer are queued for this bot; default true."
+            }
+          },
+          "required": [
+            "bot"
+          ]
+        }
       }
     ],
     "contextProviders": [
@@ -500,7 +611,7 @@
   "localized": {
     "zh-CN": {
       "name": "Octo 待办",
-      "description": "每天只计划当天的事：待办映射到项目，带截止、创建时间与执行状态；可一键派发给本机/云主机/SSH 项目里的 Agent，执行完回传报告，你在待办里复核或打回重做；支持 CSV/Markdown/Excel/JSON 导入导出。"
+      "description": "每天只计划当天的事：待办可随机分配给本机/云主机/SSH 项目（含分支工作区）里的 Agent，或交给 Bot 领取；执行完回传报告，在待办里复核或打回重做；支持 CSV/Markdown/Excel/JSON 导入导出。"
     }
   }
 }

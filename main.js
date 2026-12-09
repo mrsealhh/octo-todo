@@ -6,14 +6,19 @@
 
 import * as octopus from 'octopus';
 import {
+  ASSIGN_STRATEGIES,
   PRIORITIES,
   PROJECT_COLORS,
   acceptRun,
   addDays,
-  applyImport,
+  addPoolTarget,
   addProject,
   addTask,
+  applyAssignments,
+  applyImport,
+  assignTask,
   attachRunSession,
+  autopilotCandidates,
   createdLabel,
   createStore,
   dayKey,
@@ -29,14 +34,20 @@ import {
   isRunning,
   isValidDay,
   normalizeStore,
+  pickPoolTarget,
+  planAssignments,
   planImport,
+  poolTargets,
+  queuedAgentTasks,
   rejectRun,
   relativeDayLabel,
+  removePoolTarget,
   renameProject,
   reorderTask,
   rollover,
   rolloverCandidates,
   runLabel,
+  runningTaskCount,
   setDefaultProject,
   setProjectColor,
   setTaskDone,
@@ -47,6 +58,7 @@ import {
   tasksOn,
   toAgentJson,
   updateDispatch,
+  updatePoolTarget,
   updateTask,
   weekdayIndex as weekdayOf,
   WEEKDAY_SHORT,
@@ -68,6 +80,7 @@ import {
 
 const {
   agents,
+  bots,
   commands,
   config,
   env,
@@ -95,6 +108,10 @@ const KEY = {
   rollover: `${PLUGIN_ID}.rollover`,
   dispatchAgent: `${PLUGIN_ID}.dispatchAgent`,
   dispatchProject: `${PLUGIN_ID}.dispatchProject`,
+  autopilot: `${PLUGIN_ID}.autopilot`,
+  autopilotLimit: `${PLUGIN_ID}.autopilotLimit`,
+  autopilotStrategy: `${PLUGIN_ID}.autopilotStrategy`,
+  coordinatorBot: `${PLUGIN_ID}.coordinatorBot`,
 };
 
 const CMD = {
@@ -215,6 +232,14 @@ function readSettings() {
   store.settings.showCompleted = show === undefined ? store.settings.showCompleted !== false : !!show;
   const mode = config.get(KEY.rollover);
   if (ROLLOVER_MODES.includes(mode)) store.settings.rollover = mode;
+
+  const autopilot = config.get(KEY.autopilot);
+  if (autopilot === 'auto' || autopilot === 'off') store.settings.autopilot.mode = autopilot;
+  const limit = Number(config.get(KEY.autopilotLimit));
+  if (Number.isFinite(limit) && limit > 0) store.settings.autopilot.limit = Math.max(1, Math.min(10, Math.round(limit)));
+  const strategy = config.get(KEY.autopilotStrategy);
+  if (ASSIGN_STRATEGIES.includes(strategy) && strategy !== 'manual') store.settings.autopilot.strategy = strategy;
+
   readDispatchDefaults();
 }
 
@@ -250,6 +275,7 @@ export async function activate(pluginCtx) {
 
   ctx.subscriptions.push(config.onDidChange(guarded('config change', () => {
     readSettings();
+    startAutopilotTimer();
     refreshSurfaces();
   })));
 
@@ -269,6 +295,7 @@ export async function activate(pluginCtx) {
   saveSoon(0);
   updateStatusBar();
   refreshSurfaces();
+  startAutopilotTimer();
 
   // First run: open the board once, so the entry point is obvious even with the status bar hidden.
   try {
@@ -284,6 +311,10 @@ export async function activate(pluginCtx) {
 export function deactivate() {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = null;
+  if (autopilotTimer) clearInterval(autopilotTimer);
+  autopilotTimer = null;
+  if (autopilotStart) clearTimeout(autopilotStart);
+  autopilotStart = null;
   surfaces.clear();
   statusItem = null;
 }
@@ -484,6 +515,18 @@ function boardHeader(day, today, stats, compact) {
         onClick: () => goDay(addDays(day, 1)),
       }),
       isToday ? null : ui.button({ label: t('回今天', 'Today'), variant: 'ghost', size: 'sm', onClick: () => goToday() }),
+      ui.iconButton({
+        icon: 'lucide:shuffle',
+        size: 'sm',
+        tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
+        onClick: () => void openAutoAssignDialog(),
+      }),
+      ui.iconButton({
+        icon: 'lucide:shuffle',
+        size: 'sm',
+        tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
+        onClick: () => void openAutoAssignDialog(),
+      }),
       ui.button({
         label: compact ? '' : t('新建', 'New'),
         icon: 'lucide:plus',
@@ -760,8 +803,13 @@ function taskRow(task, options = {}) {
   if (task.notes) {
     meta.push(ui.icon('lucide:notebook-pen', { size: 'xs', color: 'muted', tooltip: t('有备注', 'has notes') }));
   }
+  if (task.dispatch?.assignment?.name && (task.dispatch.state === 'none' || task.dispatch.state === 'queued')) {
+    meta.push(ui.text(`→ ${task.dispatch.assignment.name}`, { variant: 'caption', color: 'muted' }));
+  }
   if (run) {
     meta.push(ui.badge(run.text, { color: run.tone }));
+  } else if (task.dispatch?.assignment?.name && !done) {
+    meta.push(ui.text(`→ ${task.dispatch.assignment.name}`, { variant: 'caption', color: 'muted', truncate: true }));
   }
 
   return ui.column({ key: `task:${task.id}`, gap: 0.15 }, [
@@ -870,7 +918,7 @@ function runRow(task) {
 
 function isRunnable(task) {
   const state = task.dispatch?.state ?? 'none';
-  return state === 'none' || state === 'accepted' || state === 'failed' || state === 'rework';
+  return state === 'none' || state === 'queued' || state === 'accepted' || state === 'failed' || state === 'rework';
 }
 
 function taskActions(task, done) {
@@ -897,6 +945,13 @@ function taskActions(task, done) {
       label: t('执行设置', 'Run settings'),
       icon: 'lucide:settings-2',
       onSelect: () => void openDispatchDialog(task.id, { configureOnly: true }),
+    },
+    done ? null : { label: t('从执行池随机分配', 'Assign from the pool'), icon: 'lucide:shuffle', onSelect: () => openAssignTask(task.id) },
+    { label: t('执行池…', 'Assignment pool…'), icon: 'lucide:layers', onSelect: () => openPoolDialog() },
+    done ? null : {
+      label: t('按执行池随机分配', 'Assign from the pool'),
+      icon: 'lucide:shuffle',
+      onSelect: () => openAssignTask(task.id),
     },
     task.dispatch?.report
       ? { label: t('查看执行报告', 'View run report'), icon: 'lucide:file-text', onSelect: () => openReportDialog(task.id) }
@@ -962,6 +1017,10 @@ function boardFooter() {
       t('每天只计划当天的事，杂活放进「杂活」。', 'Plan only today; keep chores in the Inbox project.'),
       { variant: 'caption', color: 'muted', grow: 1 },
     ),
+    ui.iconButton({ icon: 'lucide:layers', size: 'sm', tooltip: t('执行池', 'Assignment pool'), onClick: () => openPoolDialog() }),
+    ui.iconButton({ icon: 'lucide:layers', size: 'sm', tooltip: t('执行池', 'Assignment pool'), onClick: () => openPoolDialog() }),
+    ui.iconButton({ icon: 'lucide:shuffle', size: 'sm', tooltip: t('随机分配今日待办', 'Distribute today’s tasks'), onClick: () => void openAutoAssignDialog() }),
+    ui.iconButton({ icon: 'lucide:layers', size: 'sm', tooltip: t('执行池', 'Assignment pool'), onClick: () => openPoolDialog() }),
     ui.iconButton({ icon: 'lucide:arrow-left-right', size: 'sm', tooltip: t('导入 / 导出', 'Import / export'), onClick: () => openDataDialog() }),
     ui.iconButton({ icon: 'lucide:folder', size: 'sm', tooltip: t('管理项目', 'Manage projects'), onClick: () => openProjectsDialog() }),
     ui.iconButton({ icon: 'lucide:settings-2', size: 'sm', tooltip: t('设置', 'Settings'), onClick: () => openSettingsDialog() }),
@@ -1458,6 +1517,9 @@ function openSettingsDialog() {
     showCompleted: store.settings.showCompleted !== false,
     rollover: store.settings.rollover,
     defaultProjectId: defaultProjectId(),
+    autopilot: store.settings.autopilot.mode,
+    autopilotLimit: store.settings.autopilot.limit,
+    autopilotStrategy: store.settings.autopilot.strategy,
   };
   void ui.showDialog({
     title: t('待办设置', 'Todo settings'),
@@ -1485,6 +1547,93 @@ function openSettingsDialog() {
         onChange: value => { draft.defaultProjectId = value; },
       }),
       ui.divider(),
+      ui.text(t('自动执行（Bot / 执行池）', 'Automation (bots & pool)'), { variant: 'caption', color: 'secondary' }),
+      ui.select({
+        label: t('自动执行今天的待办', 'Run today’s tasks automatically'),
+        options: [
+          { value: 'off', label: t('关闭', 'Off') },
+          { value: 'auto', label: t('开启：每次打开/每 15 分钟', 'On: on open and every 15 min') },
+        ],
+        value: draft.autopilotMode,
+        onChange: value => { draft.autopilotMode = value; },
+      }),
+      ui.row({ gap: 0.75, align: 'end', wrap: true }, [
+        ui.select({
+          label: t('并发上限', 'Concurrency'),
+          options: [1, 2, 3, 4, 5].map(count => ({ value: String(count), label: String(count) })),
+          value: draft.autopilotLimit,
+          width: 120,
+          onChange: value => { draft.autopilotLimit = value; },
+        }),
+        ui.select({
+          label: t('分配策略', 'Strategy'),
+          options: [
+            { value: 'random', label: t('随机', 'Random') },
+            { value: 'leastBusy', label: t('最闲', 'Least busy') },
+            { value: 'roundRobin', label: t('轮流', 'Round robin') },
+          ],
+          value: draft.autopilotStrategy,
+          width: 150,
+          onChange: value => { draft.autopilotStrategy = value; },
+        }),
+        ui.select({
+          label: t('协调 Bot', 'Coordinator bot'),
+          options: [{ value: '', label: t('不指定', 'None') }, ...botCache.list.map(bot => ({ value: bot.id, label: bot.name }))],
+          value: draft.coordinatorBot,
+          width: 170,
+          onChange: value => { draft.coordinatorBot = value; },
+        }),
+        ui.button({
+          label: t('执行池…', 'Pool…'),
+          size: 'sm',
+          variant: 'ghost',
+          icon: 'lucide:layers',
+          onClick: () => openPoolDialog(),
+        }),
+      ]),
+      ui.divider(),
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.icon('lucide:shuffle', { size: 'sm', color: 'accent' }),
+        ui.text(t('随机分配 / 自动执行', 'Random assignment / autopilot'), { variant: 'caption', color: 'secondary', grow: 1 }),
+        ui.button({
+          label: t('执行池…', 'Pool…'),
+          size: 'sm',
+          variant: 'ghost',
+          icon: 'lucide:layers',
+          onClick: () => { close(false); void openPoolDialog(); },
+        }),
+      ]),
+      ui.row({ gap: 0.75, align: 'end', wrap: true }, [
+        ui.select({
+          label: t('自动执行今天的待办', 'Autopilot for today'),
+          options: [
+            { value: 'off', label: t('关闭', 'Off') },
+            { value: 'auto', label: t('开启（每 15 分钟补位）', 'On (top up every 15 min)') },
+          ],
+          value: draft.autopilot,
+          width: 210,
+          onChange: value => { draft.autopilot = value; },
+        }),
+        ui.select({
+          label: t('并发上限', 'Concurrency'),
+          options: [1, 2, 3, 4, 5].map(limit => ({ value: String(limit), label: String(limit) })),
+          value: String(draft.autopilotLimit),
+          width: 100,
+          onChange: value => { draft.autopilotLimit = Number(value) || 1; },
+        }),
+        ui.select({
+          label: t('默认策略', 'Strategy'),
+          options: [
+            { value: 'random', label: t('随机', 'Random') },
+            { value: 'leastBusy', label: t('最闲', 'Least busy') },
+            { value: 'roundRobin', label: t('轮流', 'Round robin') },
+          ],
+          value: draft.autopilotStrategy,
+          width: 120,
+          onChange: value => { draft.autopilotStrategy = value; },
+        }),
+      ]),
+      ui.divider(),
       ui.row({ gap: 0.5, align: 'center', wrap: true }, [
         ui.text(t(`共 ${store.tasks.length} 项，其中 ${store.tasks.filter(task => task.done).length} 项已完成`, `${store.tasks.length} tasks, ${store.tasks.filter(task => task.done).length} done`), {
           variant: 'caption',
@@ -1509,10 +1658,26 @@ function openSettingsDialog() {
           onClick: () => {
             store.settings.showCompleted = draft.showCompleted;
             store.settings.rollover = draft.rollover;
+            store.settings.autopilot.mode = draft.autopilotMode;
+            store.settings.autopilot.limit = Number(draft.autopilotLimit) || 2;
+            store.settings.autopilot.strategy = draft.autopilotStrategy;
+            coordinatorBot = draft.coordinatorBot;
             setDefaultProject(store, draft.defaultProjectId);
             uiState.composer.projectId = draft.defaultProjectId;
+            store.settings.autopilot.mode = draft.autopilot;
+            store.settings.autopilot.limit = draft.autopilotLimit;
+            store.settings.autopilot.strategy = draft.autopilotStrategy;
             void config.set(KEY.showCompleted, draft.showCompleted);
             void config.set(KEY.rollover, draft.rollover);
+            void config.set(KEY.autopilot, draft.autopilotMode);
+            void config.set(KEY.autopilotLimit, Number(draft.autopilotLimit) || 2);
+            void config.set(KEY.autopilotStrategy, draft.autopilotStrategy);
+            void config.set(KEY.coordinatorBot, draft.coordinatorBot);
+            startAutopilotTimer();
+            void config.set(KEY.autopilot, draft.autopilot);
+            void config.set(KEY.autopilotLimit, draft.autopilotLimit);
+            void config.set(KEY.autopilotStrategy, draft.autopilotStrategy);
+            startAutopilotTimer();
             commit({ toast: t('设置已保存', 'Settings saved'), kind: 'success' });
             close(true);
           },
@@ -1719,6 +1884,84 @@ function registerTools() {
     },
   }));
 
+  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.autopilot`, {
+    async execute(args = {}) {
+      const result = await runAutopilot({
+        limit: args.count,
+        strategy: args.strategy,
+        dryRun: args.dryRun === true,
+        source: 'bot',
+        silent: true,
+      });
+      if (result.error) return toolError(`Autopilot: ${result.error}`);
+      result.note = 'Agent targets start now; bot targets wait for todo_claim. Use todo_dispatch({ id }) to launch an assigned task.';
+      if (args.bot) result.bot = String(args.bot);
+      return toolText(result);
+    },
+  }));
+
+  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.claim`, {
+    async execute(args = {}) {
+      const count = Math.max(1, Math.min(10, Number(args.count) || 1));
+      const needle = String(args.bot ?? '').trim().toLowerCase();
+      if (!needle) return toolError('Pass `bot` (a bot id or name).');
+      try {
+        await loadBots();
+      } catch {
+        // claiming still works when the bot is configured in the pool
+      }
+      let target = store.settings.pool.find(entry => entry.kind === 'bot'
+        && ((entry.botId || '').toLowerCase() === needle || (entry.botName || '').toLowerCase() === needle));
+      if (!target) {
+        const bot = botCache.list.find(entry => entry.id.toLowerCase() === needle || entry.name.toLowerCase() === needle);
+        if (!bot) return toolError(`No bot matches "${args.bot}". Add it to the assignment pool first.`);
+        target = {
+          id: `claim:${bot.id}`,
+          kind: 'bot',
+          name: `Bot · ${bot.name}`,
+          botId: bot.id,
+          botName: bot.name,
+          agentId: '',
+          agentName: '',
+          projectId: '',
+          projectName: '',
+          deviceKey: '',
+          workspacePath: '',
+          model: '',
+          prompt: '',
+          weight: 1,
+          enabled: true,
+        };
+      }
+      let tasks = store.tasks.filter(task => !task.done
+        && task.dispatch?.state === 'queued'
+        && task.dispatch?.botId === target.botId);
+      if (tasks.length < count && args.takeUnassigned !== false) {
+        const extra = autopilotCandidates(store, dayKey())
+          .filter(task => !task.dispatch?.assignment)
+          .slice(0, count - tasks.length);
+        for (const task of extra) assignTask(store, task.id, target, 'claim');
+        if (extra.length) commit();
+        tasks = store.tasks.filter(task => !task.done
+          && task.dispatch?.state === 'queued'
+          && task.dispatch?.botId === target.botId);
+      }
+      return toolText({
+        bot: target.botName || target.botId,
+        count: Math.min(tasks.length, count),
+        tasks: tasks.slice(0, count).map(task => ({
+          id: task.id,
+          title: task.title,
+          day: task.day,
+          due: task.due || null,
+          project: task.dispatch?.projectName || '',
+          brief: buildBrief(task),
+        })),
+        hint: 'Run one with todo_dispatch({ id }) and submit the report with todo_report({ id, summary }).',
+      });
+    },
+  }));
+
   disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.projects`, {
     async execute() {
       return toolText({
@@ -1788,12 +2031,17 @@ function registerContextProvider() {
 
 const dispatchCache = { projects: [], agents: [], loadedAt: 0 };
 const dispatchDefaults = { agentId: '', projectId: '' };
-
+const botCache = { list: [], loadedAt: 0 };
+let autopilotTimer = null;
+let autopilotStart = null;
+let coordinatorBot = '';
 function readDispatchDefaults() {
   const agentId = config.get(KEY.dispatchAgent);
   if (typeof agentId === 'string' && agentId) dispatchDefaults.agentId = agentId;
   const projectId = config.get(KEY.dispatchProject);
   if (typeof projectId === 'string' && projectId) dispatchDefaults.projectId = projectId;
+  const bot = config.get(KEY.coordinatorBot);
+  coordinatorBot = typeof bot === 'string' ? bot : '';
 }
 
 async function loadDispatchTargets(force = false) {
@@ -1807,6 +2055,7 @@ async function loadDispatchTargets(force = false) {
     locationKind: String(item.locationKind ?? 'local'),
     sshHost: item.sshHost ?? '',
     remoteHost: item.remoteHost ?? '',
+    workspaces: Array.isArray(item.workspaces) ? item.workspaces.map(path => String(path)) : [],
   }));
   dispatchCache.agents = (Array.isArray(allAgents) ? allAgents : [])
     .filter(agent => agent && agent.id)
@@ -1854,6 +2103,7 @@ function resolveDispatchConfig(task) {
     deviceKey: project?.deviceKey ?? '',
     model: dispatch.model || '',
     prompt: dispatch.prompt || '',
+    workspacePath: dispatch.workspacePath || '',
   };
 }
 
@@ -1947,13 +2197,14 @@ async function runTask(taskId, options = {}) {
     deviceKey: project?.deviceKey ?? '',
     model: config.model,
     prompt: config.prompt,
+    workspacePath: config.workspacePath,
   });
   commit();
   if (!options.silent) ui.toast(t(`已派发给 ${agentNameOf(config.agentId)}`, `Sent to ${agentNameOf(config.agentId)}`), { kind: 'info' });
 
   try {
     const itemId = await agents.launch(config.agentId, {
-      workingDirectory: project?.path || undefined,
+      workingDirectory: config.workspacePath || project?.path || undefined,
       model: config.model || undefined,
       prompt: brief,
     });
@@ -2392,4 +2643,488 @@ function openDataDialog() {
       ]),
     ]),
   });
+}
+
+// ---------------------------------------------------------------- dispatch pool & autopilot
+
+async function loadBots(force = false) {
+  if (!force && botCache.loadedAt && Date.now() - botCache.loadedAt < 60_000) return botCache.list;
+  try {
+    const list = typeof bots?.list === 'function' ? await bots.list() : [];
+    botCache.list = (Array.isArray(list) ? list : []).map(bot => ({
+      id: String(bot.id),
+      name: String(bot.name ?? bot.id),
+      paused: bot.paused === true,
+      current: bot.current === true,
+    }));
+  } catch (error) {
+    ctx?.log?.warn?.(`bots.list failed: ${error?.message ?? error}`);
+    botCache.list = [];
+  }
+  botCache.loadedAt = Date.now();
+  return botCache.list;
+}
+
+function agentsAvailable() {
+  return agentOptions().length > 0;
+}
+
+function baseName(path) {
+  const parts = String(path ?? '').split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path ?? '');
+}
+
+function targetCaption(target) {
+  if (target.kind === 'bot') return t('交给 Bot 领取', 'The bot claims it');
+  const project = projectRecord(target.projectId);
+  return [
+    project ? locationLabel(project) : target.deviceKey || 'local',
+    target.projectName || project?.name || target.projectId,
+    target.workspacePath ? t(`工作区 ${baseName(target.workspacePath)}`, `workspace ${baseName(target.workspacePath)}`) : '',
+    target.agentName || target.agentId,
+  ].filter(Boolean).join(' · ');
+}
+
+function workspaceOptions(projectId) {
+  const project = projectRecord(projectId);
+  const options = [{ value: '', label: t('项目根目录', 'Project root') }];
+  for (const path of project?.workspaces ?? []) {
+    options.push({ value: path, label: baseName(path) });
+  }
+  return options;
+}
+
+function seedPoolFromProjects() {
+  const agent = agentOptions()[0]?.value;
+  if (!agent) return 0;
+  const agentName = agentNameOf(agent);
+  let added = 0;
+  for (const project of dispatchCache.projects) {
+    const exists = store.settings.pool.some(target => target.kind !== 'bot'
+      && target.projectId === project.id && !target.workspacePath && target.agentId === agent);
+    if (exists) continue;
+    const target = addPoolTarget(store, {
+      kind: 'agent',
+      name: `${project.name} · ${agentName}`,
+      agentId: agent,
+      agentName,
+      projectId: project.id,
+      projectName: project.name,
+      deviceKey: project.deviceKey,
+      weight: 1,
+    });
+    if (target) added += 1;
+  }
+  return added;
+}
+
+function startAutopilotTimer() {
+  if (autopilotTimer) clearInterval(autopilotTimer);
+  autopilotTimer = null;
+  if (autopilotStart) clearTimeout(autopilotStart);
+  autopilotStart = null;
+  if (store.settings.autopilot?.mode !== 'auto') return;
+  autopilotStart = setTimeout(() => {
+    autopilotStart = null;
+    void runAutopilot({ source: 'auto' });
+  }, 5000);
+  autopilotTimer = setInterval(() => { void runAutopilot({ source: 'auto' }); }, 15 * 60 * 1000);
+}
+
+/**
+ * Assigns today's open tasks to the pool and, when not a dry run, launches them within the
+ * concurrency limit. Shared by the dialog, the timer and the todo_autopilot MCP tool.
+ */
+async function runAutopilot(options = {}) {
+  if (!ready) return { error: 'not ready' };
+  try {
+    await loadDispatchTargets();
+  } catch (error) {
+    return { error: `projects: ${error?.message ?? error}` };
+  }
+  if (!poolTargets(store).length) return { error: 'empty pool' };
+  const strategy = ASSIGN_STRATEGIES.includes(options.strategy) && options.strategy !== 'manual'
+    ? options.strategy
+    : store.settings.autopilot.strategy;
+  const limit = Math.max(1, Math.min(10, Number(options.limit ?? store.settings.autopilot.limit) || 1));
+  let slots = limit - runningTaskCount(store);
+  const result = { strategy, assigned: [], launched: [], queued: [], unassigned: [], running: runningTaskCount(store), skipped: '' };
+  if (slots <= 0) {
+    result.skipped = 'busy';
+    return result;
+  }
+
+  const waiting = queuedAgentTasks(store);
+  const candidates = autopilotCandidates(store);
+  if (options.dryRun) {
+    const plan = planAssignments(store, candidates.slice(0, slots), { strategy, dryRun: true });
+    return {
+      ...result,
+      dryRun: true,
+      assigned: plan.pairs.map(pair => ({ id: pair.taskId, target: pair.target.name, kind: pair.target.kind })),
+      unassigned: plan.unassigned.map(task => task.id),
+      waiting: waiting.slice(0, slots).map(task => task.id),
+    };
+  }
+
+  for (const task of waiting) {
+    if (slots <= 0) break;
+    const launched = await runTask(task.id, { trigger: options.source === 'bot' ? 'bot' : 'manual', silent: true });
+    if (launched.ok) slots -= 1;
+    result.launched.push({ id: task.id, ok: launched.ok, itemId: launched.itemId, error: launched.error });
+  }
+
+  if (slots > 0) {
+    const plan = planAssignments(store, candidates.slice(0, slots), { strategy });
+    applyAssignments(store, plan.pairs, strategy);
+    result.assigned = plan.pairs.map(pair => ({ id: pair.taskId, target: pair.target.name, kind: pair.target.kind }));
+    result.unassigned = plan.unassigned.map(task => task.id);
+    for (const pair of plan.pairs) {
+      if (pair.target.kind === 'bot') {
+        result.queued.push({ id: pair.taskId, bot: pair.target.botName || pair.target.name });
+        continue;
+      }
+      if (slots <= 0) {
+        result.queued.push({ id: pair.taskId, reason: 'limit' });
+        continue;
+      }
+      const launched = await runTask(pair.taskId, { trigger: options.source === 'bot' ? 'bot' : 'manual', silent: true });
+      slots -= 1;
+      result.launched.push({ id: pair.taskId, ok: launched.ok, itemId: launched.itemId, error: launched.error });
+    }
+  }
+
+  saveSoon();
+  refreshSurfaces();
+  if (!options.silent) {
+    const started = result.launched.filter(item => item.ok).length;
+    const handed = result.queued.filter(item => item.bot).length;
+    ui.toast(
+      t(
+        `随机分配完成：启动 ${started} 个执行${handed ? `，${handed} 项交给 Bot` : ''}`,
+        `Distributed: ${started} run(s) started${handed ? `, ${handed} handed to bots` : ''}`,
+      ),
+      { kind: started || handed ? 'success' : 'info' },
+    );
+  }
+  return result;
+}
+
+function poolRow(target, invalidate) {
+  const isBot = target.kind === 'bot';
+  const icon = isBot ? 'lucide:bot' : target.workspacePath ? 'lucide:git-branch' : 'lucide:folder';
+  return ui.column({ key: `pool:${target.id}`, gap: 0.15, padding: [0.4, 0.5], radius: 8, background: target.enabled === false ? undefined : 'surfaceMuted' }, [
+    ui.row({ gap: 0.5, align: 'center' }, [
+      ui.switch({
+        value: target.enabled !== false,
+        onChange: value => {
+          updatePoolTarget(store, target.id, { enabled: value === true });
+          commit();
+          invalidate();
+        },
+      }),
+      ui.icon(icon, { size: 'sm', color: isBot ? 'accent' : 'secondary' }),
+      ui.column({ gap: 0.1, grow: 1 }, [
+        ui.text(target.name, { variant: 'caption', truncate: true }),
+        ui.text(targetCaption(target), { variant: 'caption', color: 'muted', truncate: true }),
+      ]),
+      ui.numberField({
+        value: target.weight ?? 1,
+        min: 1,
+        max: 20,
+        width: 64,
+        onChange: value => {
+          updatePoolTarget(store, target.id, { weight: Number(value) });
+          saveSoon();
+        },
+      }),
+      ui.iconButton({
+        icon: 'lucide:trash-2',
+        size: 'sm',
+        tooltip: t('移除', 'Remove'),
+        onClick: () => {
+          removePoolTarget(store, target.id);
+          commit();
+          invalidate();
+        },
+      }),
+    ]),
+  ]);
+}
+
+function openPoolDialog() {
+  void (async () => {
+    try {
+      await loadDispatchTargets(true);
+      await loadBots(true);
+    } catch (error) {
+      ui.toast(t(`读取项目失败：${error?.message ?? error}`, `Could not list projects: ${error?.message ?? error}`), { kind: 'error' });
+      return;
+    }
+    if (!agentsAvailable()) {
+      ui.toast(t('没有可用的 Agent', 'No agents available'), { kind: 'warning' });
+      return;
+    }
+    const draft = {
+      projectId: dispatchCache.projects[0]?.id ?? '',
+      workspacePath: '',
+      agentId: agentOptions()[0]?.value ?? '',
+      botId: botCache.list[0]?.id ?? '',
+    };
+
+    void ui.showDialog({
+      title: t('执行池', 'Dispatch pool'),
+      size: 'md',
+      render: ({ close, invalidate }) => {
+        const pool = poolTargets(store, { includeDisabled: true });
+        return ui.column({ gap: 1, height: 560, width: 'fill' }, [
+          ui.row({ gap: 0.5, align: 'center' }, [
+            ui.icon('lucide:layers', { size: 'sm', color: 'accent' }),
+            ui.text(t(`执行池（${pool.length}）`, `Dispatch pool (${pool.length})`), { variant: 'heading', grow: 1 }),
+            ui.button({
+              label: t('从项目生成', 'Seed from projects'),
+              size: 'sm',
+              variant: 'ghost',
+              icon: 'lucide:sparkles',
+              disabled: !agentsAvailable(),
+              onClick: () => {
+                const added = seedPoolFromProjects();
+                if (added) commit({ toast: t(`已添加 ${added} 个目标`, `Added ${added} target(s)`), kind: 'success' });
+                invalidate();
+              },
+            }),
+          ]),
+          ui.text(
+            t('勾选的目标参与随机分配；权重越大越容易被选中。分支工作区可以并行跑不同任务。',
+              'Enabled targets take part in random assignment; higher weight is picked more often. Worktrees allow parallel runs.'),
+            { variant: 'caption', color: 'muted' },
+          ),
+          ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.3 }, pool.length
+            ? pool.map(target => poolRow(target, invalidate))
+            : [ui.text(t('还没有目标：先“从项目生成”，或在下面添加。', 'Empty: seed from projects or add one below.'), { variant: 'caption', color: 'muted' })])),
+          ui.divider(),
+          ui.text(t('添加项目目标', 'Add a project target'), { variant: 'caption', color: 'secondary' }),
+          ui.row({ gap: 0.5, align: 'end', wrap: true }, [
+            ui.select({
+              label: t('项目', 'Project'),
+              options: projectTargetOptions(),
+              value: draft.projectId,
+              width: 190,
+              onChange: value => { draft.projectId = value; draft.workspacePath = ''; invalidate(); },
+            }),
+            ui.select({
+              label: t('工作区', 'Workspace'),
+              options: workspaceOptions(draft.projectId),
+              value: draft.workspacePath,
+              width: 170,
+              onChange: value => { draft.workspacePath = value; },
+            }),
+            ui.select({
+              label: t('Agent', 'Agent'),
+              options: agentOptions(),
+              value: draft.agentId,
+              width: 140,
+              onChange: value => { draft.agentId = value; },
+            }),
+            ui.button({
+              label: t('添加', 'Add'),
+              size: 'sm',
+              variant: 'primary',
+              disabled: !draft.projectId || !draft.agentId,
+              onClick: () => {
+                const project = projectRecord(draft.projectId);
+                if (!project || !draft.agentId) return;
+                addPoolTarget(store, {
+                  kind: 'agent',
+                  name: `${project.name}${draft.workspacePath ? ` · ${baseName(draft.workspacePath)}` : ''} · ${agentNameOf(draft.agentId)}`,
+                  agentId: draft.agentId,
+                  agentName: agentNameOf(draft.agentId),
+                  projectId: project.id,
+                  projectName: project.name,
+                  deviceKey: project.deviceKey,
+                  workspacePath: draft.workspacePath,
+                });
+                commit();
+                invalidate();
+              },
+            }),
+          ]),
+          ui.row({ gap: 0.5, align: 'end', wrap: true }, [
+            ui.select({
+              label: t('Bot 目标（等 Bot 领取）', 'Bot target (claims later)'),
+              options: botCache.list.length
+                ? botCache.list.map(bot => ({ value: bot.id, label: `${bot.name}${bot.paused ? t('（暂停）', ' (paused)') : ''}` }))
+                : [{ value: '', label: t('没有可用的 Bot', 'No bots') }],
+              value: draft.botId,
+              width: 220,
+              onChange: value => { draft.botId = value; },
+            }),
+            ui.button({
+              label: t('添加 Bot', 'Add bot'),
+              size: 'sm',
+              icon: 'lucide:bot',
+              disabled: !draft.botId,
+              onClick: () => {
+                const bot = botCache.list.find(entry => entry.id === draft.botId);
+                if (!bot) return;
+                addPoolTarget(store, { kind: 'bot', name: `Bot · ${bot.name}`, botId: bot.id, botName: bot.name });
+                commit();
+                invalidate();
+              },
+            }),
+            ui.row({ grow: 1 }),
+            ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(true) }),
+          ]),
+        ]);
+      },
+    });
+  })();
+}
+
+async function openAutoAssignDialog(taskIds) {
+  try {
+    await loadDispatchTargets();
+    await loadBots();
+  } catch (error) {
+    ui.toast(t(`读取项目失败：${error?.message ?? error}`, `Could not list projects: ${error?.message ?? error}`), { kind: 'error' });
+    return;
+  }
+  if (!poolTargets(store).length) {
+    const build = await ui.confirm({
+      title: t('执行池为空', 'The pool is empty'),
+      message: t('按当前项目自动生成执行池吗？每个项目使用第一个已安装的 Agent。', 'Generate a pool from your projects, one target per project?'),
+      confirmLabel: t('生成', 'Generate'),
+      cancelLabel: t('手动配置', 'Configure'),
+    });
+    if (!build) {
+      openPoolDialog();
+      return;
+    }
+    const added = seedPoolFromProjects();
+    if (!added) {
+      ui.toast(t('没有可用的项目或 Agent', 'No projects or agents available'), { kind: 'warning' });
+      openPoolDialog();
+      return;
+    }
+    commit({ toast: t(`已生成 ${added} 个执行目标`, `Generated ${added} target(s)`), kind: 'success' });
+  }
+
+  const tasks = taskIds?.length
+    ? taskIds.map(id => taskById(store, id)).filter(task => task && !task.done && !isRunning(task))
+    : autopilotCandidates(store);
+  if (!tasks.length) {
+    ui.toast(t('今天没有待分配的待办', 'Nothing to assign today'), { kind: 'info' });
+    return;
+  }
+  const draft = {
+    strategy: store.settings.autopilot.strategy,
+    run: false,
+    plan: planAssignments(store, tasks, { strategy: store.settings.autopilot.strategy, dryRun: true }),
+  };
+  const replan = () => {
+    draft.plan = planAssignments(store, tasks, { strategy: draft.strategy, dryRun: true });
+  };
+
+  void ui.showDialog({
+    title: t('随机分配', 'Random assignment'),
+    size: 'md',
+    render: ({ close, invalidate }) => ui.column({ gap: 0.9, height: 500, width: 'fill' }, [
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.icon('lucide:shuffle', { size: 'sm', color: 'accent' }),
+        ui.text(t(`${tasks.length} 项待办 · ${poolTargets(store).length} 个目标`, `${tasks.length} task(s) · ${poolTargets(store).length} target(s)`), { variant: 'heading', grow: 1 }),
+        ui.button({ label: t('管理执行池', 'Manage pool'), size: 'sm', variant: 'ghost', icon: 'lucide:layers', onClick: () => openPoolDialog() }),
+      ]),
+      ui.select({
+        label: t('策略', 'Strategy'),
+        options: [
+          { value: 'random', label: t('随机', 'Random') },
+          { value: 'leastBusy', label: t('最闲', 'Least busy') },
+          { value: 'roundRobin', label: t('轮流', 'Round robin') },
+        ],
+        value: draft.strategy,
+        width: 150,
+        onChange: value => { draft.strategy = value; replan(); invalidate(); },
+      }),
+      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.15 }, [
+        ...draft.plan.pairs.map(pair => {
+          const task = taskById(store, pair.taskId);
+          return ui.row({ key: `assign:${pair.taskId}`, gap: 0.5, align: 'center', padding: [0.3, 0.4], radius: 5, background: 'surfaceMuted' }, [
+            ui.text(task?.title ?? pair.taskId, { variant: 'caption', truncate: true, grow: 1 }),
+            ui.icon('lucide:arrow-right', { size: 'xs', color: 'muted' }),
+            ui.text(pair.target.name, { variant: 'caption', color: pair.target.kind === 'bot' ? 'accent' : 'secondary' }),
+          ]);
+        }),
+        ...draft.plan.unassigned.map(task => ui.row({ key: `skip:${task.id}`, gap: 0.5, align: 'center', padding: [0.3, 0.4] }, [
+          ui.text(task.title, { variant: 'caption', truncate: true, grow: 1 }),
+          ui.text(t('没有可用目标', 'no target'), { variant: 'caption', color: 'warning' }),
+        ])),
+      ])),
+      ui.switch({
+        label: t('分配后立即执行', 'Start the runs right away'),
+        description: t('项目目标会启动 Agent；Bot 目标只登记，等 Bot 领取。', 'Project targets start an agent; bot targets wait for their bot.'),
+        value: draft.run,
+        onChange: value => { draft.run = value === true; },
+      }),
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.row({ grow: 1 }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
+        ui.button({
+          label: t('只分配', 'Assign only'),
+          size: 'sm',
+          disabled: !draft.plan.pairs.length,
+          onClick: () => {
+            applyAssignments(store, draft.plan.pairs, draft.strategy);
+            commit({ toast: t(`已分配 ${draft.plan.pairs.length} 项`, `Assigned ${draft.plan.pairs.length}`), kind: 'success' });
+            close(true);
+          },
+        }),
+        ui.button({
+          label: t('分配并执行', 'Assign and run'),
+          size: 'sm',
+          variant: 'primary',
+          icon: 'lucide:play',
+          disabled: !draft.plan.pairs.length,
+          onClick: () => {
+            close(true);
+            void runAssignments(draft.plan.pairs, draft.strategy);
+          },
+        }),
+      ]),
+    ]),
+  });
+}
+
+async function runAssignments(pairs, strategy) {
+  applyAssignments(store, pairs, strategy);
+  saveSoon();
+  let started = 0;
+  let handed = 0;
+  let slots = Math.max(0, (store.settings.autopilot.limit || 1) - runningTaskCount(store));
+  for (const pair of pairs) {
+    if (pair.target.kind === 'bot') { handed += 1; continue; }
+    if (slots <= 0) break;
+    const result = await runTask(pair.taskId, { trigger: 'manual', silent: true });
+    if (result.ok) { started += 1; slots -= 1; }
+  }
+  commit({
+    toast: t(`已分配 ${pairs.length} 项，启动 ${started} 个执行${handed ? `，${handed} 项等 Bot 领取` : ''}`,
+      `Assigned ${pairs.length}; ${started} started${handed ? `, ${handed} waiting for a bot` : ''}`),
+    kind: started || handed ? 'success' : 'info',
+  });
+}
+
+function openAssignTask(taskId) {
+  const task = taskById(store, taskId);
+  if (!task) return;
+  if (!poolTargets(store).length) {
+    void openAutoAssignDialog([taskId]);
+    return;
+  }
+  const target = pickPoolTarget(store, { strategy: store.settings.autopilot.strategy });
+  if (!target) {
+    ui.toast(t('执行池里没有可用目标', 'No available target in the pool'), { kind: 'warning' });
+    return;
+  }
+  assignTask(store, task.id, target, 'manual');
+  commit({ toast: t(`已分配给「${target.name}」`, `Assigned to ${target.name}`), kind: 'success' });
 }

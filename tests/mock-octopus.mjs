@@ -29,6 +29,7 @@ export const fixtures = {
   agents: [{ id: 'opencode', name: 'OpenCode', installed: true }],
   pickFile: null,
   pickSave: null,
+  bots: [{ id: 'bot-1', name: 'Octopus', paused: false, current: true }],
   currentProjectId: null,
   launchId: 'item-1',
   failLaunch: null,
@@ -246,6 +247,14 @@ export const agents = {
   onSignal: () => disposable(),
   lastSignal: () => null,
   sessions: [],
+};
+
+export const bots = {
+  list: async () => fixtures.bots,
+  get state() { return { mode: true, attention: 0, working: false }; },
+  onDidChange: () => disposable(),
+  select: async () => true,
+  setMode: async () => true,
 };
 
 export const sessions = {

@@ -20,6 +20,10 @@ done flag. The built-in project **杂活 (id `inbox`)** is the default home for 
 | `todo_projects` | Look up project ids/names and the default project before adding |
 | `todo_dispatch` | Start an automated run for a task in a chosen Octopus project (`project`, `agent`, optional `prompt`) |
 | `todo_report` | Submit the run report: `id`, `summary`, optional `files`, `tests`, `risks`, `failed` |
+| `todo_autopilot` | Spread today's unassigned tasks across the dispatch pool and start them (respects the concurrency limit) |
+| `todo_claim` | Claim the tasks assigned to this bot (or unassigned ones) and get their briefs |
+| `todo_autopilot` | Assign today’s open tasks from the dispatch pool and start runs (bounded by the concurrency limit) |
+| `todo_claim` | Claim work assigned to this bot (or take unassigned work) and receive briefs |
 
 Ids look like `t12` and stay stable. Always reuse the id returned by `todo_add` rather than guessing.
 
@@ -54,6 +58,23 @@ Ids look like `t12` and stay stable. Always reuse the id returned by `todo_add` 
   again, and let the existing task carry the history.
 - If you are the agent doing the work: finish by calling `todo_report` with the task id from the brief. A run
   without a report is still reviewable, but the person has to dig through the session to see what happened.
+
+## Bots and the dispatch pool
+
+- A Bot can be the coordinator: call `todo_autopilot({ count: 2 })` for the daily round. It assigns from the pool
+  (projects, worktrees, bots) and starts agent runs up to the limit.
+- When the pool assigned work to a bot target, claim it first: `todo_claim({ bot: "<name>", count: 1 })` returns
+  the task and its brief. Then `todo_dispatch({ id })`, and report with `todo_report`.
+- Do not claim more than you can actually start; a task stuck in `queued` is visible to the user as waiting.
+- A bot never edits another bot's task ownership silently: reassignment is a user decision unless they ask.
+
+## Daily round as a bot
+
+1. `todo_autopilot({ count: 2 })` — one random round: assigns today's tasks to projects/worktrees and launches them.
+2. `todo_claim({ bot: '<bot name>', count: 2 })` — take the tasks queued for you; each item comes with a `brief`.
+3. Run a claimed item with `todo_dispatch({ id })`; it uses the target already stored on the task.
+4. Submit `todo_report({ id, summary, files, tests })` before the turn ends so the person can review.
+5. Never claim more than you can finish in this turn; leave the rest for the next round.
 
 ## Wrap-up
 
