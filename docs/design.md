@@ -467,6 +467,8 @@ UI 复核时定下的规则，改界面前先对照这里（单位：`gap` / `pa
   宿主调用，写 `void x()` 或裸调用都会变成 `Unhandled promise rejection`（真实案例：宿主写 `settings.json` 抛
   `UnauthorizedAccessException`，插件日志里留下一条 unhandled rejection）。配置写统一用 `setConfig()`，其它用
   `background(scope, promise)` 或 `.catch(error => reportError(...))`。
+- **配置写入要合并**：`config.set` 每次都是 `settings.json` 的临时文件 + rename，连续写 8 个键会偶发
+  `UnauthorizedAccessException`。`setConfig()` 先和 `config.get()` 比对，跳过没变化的键，其余 120ms 合并后串行写。
 
 ## 20. 后续路线
 

@@ -1192,11 +1192,15 @@ test('a failing config write notifies instead of becoming an unhandled rejection
   try {
     const settings = findNode(renderView(plugin, 'mrsealhh.todo.board'), node => node.t === 'IconButton' && String(node.p?.tooltip) === '设置');
     await settings.p.onClick();
+    // change something, otherwise the coalesced writer skips every unchanged value and never touches the host
+    const toggle = findNode(host.calls.dialogTree, node => node.t === 'Switch');
+    assert.ok(toggle, 'the settings dialog has switches');
+    toggle.p.onChange(false);
     const save = findButton(host.calls.dialogTree, label => label === '保存');
     assert.ok(save, 'the settings dialog offers Save');
     save.p.onClick();
     // rejected host promises settle here; an unhandled rejection would fail this file
-    await new Promise(resolve => setTimeout(resolve, 80));
+    await new Promise(resolve => setTimeout(resolve, 300));
     assert.ok(host.calls.toasts.some(entry => entry.kind === 'error'), 'the failure is surfaced to the user');
   } finally {
     host.config.set = original;
@@ -1248,4 +1252,72 @@ test('dispatching to a cloud project leaves the working directory to the host', 
     undefined,
     'a cloud project must not receive a custom workingDirectory',
   );
+});
+
+test('saving settings coalesces config writes and skips unchanged values', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+
+  const writes = [];
+  const original = host.config.set;
+  // seed the values the dialog will save, so skipping "unchanged" is a real comparison
+  await original('mrsealhh.todo.showCompleted', true);
+  await original('mrsealhh.todo.rollover', 'ask');
+  await original('mrsealhh.todo.autopilot', 'off');
+  await original('mrsealhh.todo.autopilotLimit', 2);
+  await original('mrsealhh.todo.autopilotStrategy', 'random');
+  await original('mrsealhh.todo.coordinatorBot', '');
+  await original('mrsealhh.todo.defaultExecution', 'auto');
+  await original('mrsealhh.todo.capacityGuard', true);
+  host.config.set = async (key, value) => { writes.push(key); return original(key, value); };
+  try {
+    const settings = findNode(renderView(plugin, 'mrsealhh.todo.board'), node => node.t === 'IconButton' && String(node.p?.tooltip) === '设置');
+    await settings.p.onClick();
+    const save = findButton(host.calls.dialogTree, label => label === '保存');
+    save.p.onClick();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.deepEqual(writes, [], 'nothing changed, so nothing is written');
+  } finally {
+    host.config.set = original;
+  }
+});
+
+test('a cloud launch that returns no session explains itself and never claims success', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [{
+    id: 'p2',
+    name: 'workspace',
+    path: '/home/ci/workspace',
+    deviceKey: 'remote:abc',
+    locationKind: 'remote',
+    remoteHost: 'abc',
+  }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p2';
+  host.fixtures.failLaunch = 'The agent is not available or no project is open.';
+
+  payload(await tool('add').execute({ title: '云端任务' }));
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  const menu = findNode(tree, node => node.t === 'Menu');
+  const dispatchItem = (menu?.p?.items ?? []).find(item => String(item.label ?? '').startsWith('派发给 Agent'));
+  assert.ok(dispatchItem, 'the row menu can dispatch');
+  dispatchItem.onSelect();
+  await settle();
+
+  assert.ok(
+    texts(host.calls.dialogTree).some(text => String(text).includes('云主机')),
+    'the dialog warns that a cloud project starts the agent on that machine',
+  );
+  const run = findButton(host.calls.dialogTree, label => label === '保存并执行');
+  assert.ok(run, 'the dialog offers save and run');
+  await run.p.onClick();
+  await settle();
+
+  const messages = host.calls.toasts.map(entry => String(entry.message)).join('|');
+  assert.ok(!messages.includes('已派发给'), 'no success toast before the launch resolves');
+  assert.ok(messages.includes('云主机'), 'the failure explains what happened');
 });

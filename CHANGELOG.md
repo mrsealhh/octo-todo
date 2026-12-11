@@ -3,6 +3,22 @@
 All notable changes to Octo Todo (`mrsealhh.todo`). The plugin keeps one JSON document in the host's
 plugin storage; newer versions normalize older data on load.
 
+## 1.0.5
+
+- **Cloud dispatch tells the truth**: the host starts an agent on a cloud/SSH project through its own connection
+  and returns no local session id (`IItemOpener.OpenAgentInProject` does `_ = CreateOnHostAsync(...); return null;`),
+  so `agents.launch` answers `The agent is not available or no project is open.` even when the item was created
+  there. The run is still marked failed (the plugin cannot track it), but the message now says what it means —
+  “云主机没有返回会话：请确认云主机上已安装 X 并已连接” — and the success toast only fires after the launch
+  resolves, so “已派发给 OpenCode” can no longer appear next to a failure. The dispatch dialog also warns when a
+  cloud/SSH project is selected.
+- **Config writes are coalesced**: saving settings wrote eight `config.set` calls in a row, each a temp-file +
+  move of `settings.json`; one move occasionally failed with `UnauthorizedAccessException`, which surfaced as the
+  `config.set failed.` toast. Writes now skip values that did not change and flush one at a time after 120 ms, so a
+  normal save writes nothing (or one key).
+- Tests: 115 (added: cloud dispatch messaging/no premature success toast, and a save with unchanged values writes
+  nothing).
+
 ## 1.0.4
 
 - **Dispatching to a cloud/SSH project works again**: `runTask` forwarded `project.path` as

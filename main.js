@@ -917,6 +917,8 @@ export function deactivate() {
     autopilotStart = null;
     if (autopilotTopUp) clearTimeout(autopilotTopUp);
     autopilotTopUp = null;
+    if (configFlush) clearTimeout(configFlush);
+    configFlush = null;
     surfaces.clear();
     statusItem = null;
   } catch (error) {
@@ -1043,17 +1045,37 @@ function showDialog(options) {
 }
 
 /**
- * config.set is a host promise; callers never await it. A locked settings file (the host logs
- * UnauthorizedAccessException) must become a toast, not an unhandled rejection.
+ * config.set writes plugin-data/<id>/settings.json through a temp file + move. Eight writes in a row (the
+ * settings dialog) raced with the host and one move failed with UnauthorizedAccessException. Writes are now
+ * coalesced, skipped when the value already matches, and flushed one at a time.
  */
+const pendingConfig = new Map();
+let configFlush = null;
+
 function setConfig(key, value) {
   try {
-    const result = config.set(key, value);
-    if (result && typeof result.catch === 'function') result.catch(error => reportError('config', error));
-    return result;
+    if (config.get(key) === value) return;
+    pendingConfig.set(key, value);
+    if (configFlush) return;
+    configFlush = setTimeout(() => {
+      configFlush = null;
+      void flushConfig();
+    }, 120);
+    configFlush?.unref?.();
   } catch (error) {
     reportError('config', error);
-    return undefined;
+  }
+}
+
+async function flushConfig() {
+  const entries = [...pendingConfig];
+  pendingConfig.clear();
+  for (const [key, value] of entries) {
+    try {
+      await config.set(key, value);
+    } catch (error) {
+      reportError('config', error);
+    }
   }
 }
 
@@ -3557,7 +3579,6 @@ async function runTask(taskId, options = {}) {
     workspacePath: config.workspacePath,
   });
   commit();
-  if (!options.silent) ui.toast(t(`已派发给 ${agentNameOf(config.agentId)}`, `Sent to ${agentNameOf(config.agentId)}`), { kind: 'info' });
 
   try {
     const itemId = await agents.launch(config.agentId, {
@@ -3568,14 +3589,31 @@ async function runTask(taskId, options = {}) {
     attachRunSession(store, task.id, itemId);
     saveSoon(0);
     refreshSurfaces();
+    if (!options.silent) ui.toast(t(`已派发给 ${agentNameOf(config.agentId)}`, `Sent to ${agentNameOf(config.agentId)}`), { kind: 'info' });
     return { ok: true, itemId, taskId: task.id };
   } catch (error) {
-    const message = error?.message ?? String(error);
+    const message = launchErrorMessage(error, project, agentNameOf(config.agentId));
     finishRun(store, task.id, { error: message });
     commit();
     if (!options.silent) ui.toast(t(`启动失败：${message}`, `Launch failed: ${message}`), { kind: 'error' });
     return { ok: false, error: message };
   }
+}
+
+/**
+ * The host starts an agent on a cloud/SSH project through its own connection and returns no local session id, so
+ * agents.launch answers "The agent is not available or no project is open." even when the item was created there.
+ * Say that plainly instead of echoing the misleading host text.
+ */
+function launchErrorMessage(error, project, agentName) {
+  const raw = String(error?.message ?? error);
+  if (project && (project.locationKind ?? 'local') !== 'local' && /not available or no project is open/i.test(raw)) {
+    return t(
+      `云主机没有返回会话：请确认云主机上已安装 ${agentName} 并已连接`,
+      `The cloud host returned no session — check that ${agentName} is installed and connected there`,
+    );
+  }
+  return raw;
 }
 
 function handleTurnFinished(payload) {
@@ -3728,7 +3766,7 @@ async function openDispatchDialog(taskId, options = {}) {
   void showDialog({
     title: t('派发执行', 'Run with an agent'),
     size: 'lg',
-    render: ({ close }) => ui.column({ gap: 1, height: 430, width: 'fill' }, [
+    render: ({ close, invalidate }) => ui.column({ gap: 1, height: 430, width: 'fill' }, [
       ui.text(task.title, { variant: 'heading', truncate: true }),
       ui.text(
         t('Agent 会在选定的项目里执行这条待办，完成后用 todo_report 提交报告，你在待办里复核。',
@@ -3746,8 +3784,19 @@ async function openDispatchDialog(taskId, options = {}) {
           label: t('执行项目（本机 / 云主机 / SSH）', 'Project (local / cloud / SSH)'),
           options: projectTargetOptions(),
           value: draft.projectId,
-          onChange: value => { draft.projectId = value; },
+          onChange: value => { draft.projectId = value; invalidate(); },
         }),
+        (() => {
+          const target = projectRecord(draft.projectId);
+          if (!target || (target.locationKind ?? 'local') === 'local') return null;
+          return ui.text(
+            t(
+              '云主机 / SSH 项目由那台机器自己启动 Agent：插件拿不到会话 id，执行状态无法自动跟踪。',
+              'A cloud/SSH project starts the agent on that machine: no session id comes back, so the run cannot be tracked here.',
+            ),
+            { variant: 'caption', color: 'warning' },
+          );
+        })(),
         ui.input({
           label: t('模型（可选）', 'Model (optional)'),
           placeholder: t('留空使用 Agent 默认模型', 'Leave empty for the agent default'),
