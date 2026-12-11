@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "mrsealhh.todo",
   "name": "Octo Todo",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "A day-first personal todo board with tags, blocked states, time tracking, quick capture, recurring tasks, checklists, capacities, agent queues, project bindings, TAPD import and a daily digest for people and bots.",
   "publisher": "mrsealhh",
   "license": "MIT",

@@ -27,7 +27,7 @@ Octopus 插件 `mrsealhh.todo`：个人每日待办面板。UI 由 `main.js` 的
 
 - 状态机在 `core.js`：`none → running → review → accepted | rework → running | failed`。**不要**在 `main.js` 里直接改 `task.dispatch.state`，一律走 `startRun / attachRunSession / finishRun / submitReport / acceptRun / rejectRun`。
 - **brief 必须在 `startRun()` 之前构建**：`startRun` 会把上一轮 `feedback` 消费进 history 并清空；顺序反了，打回反馈就不会进入下一轮提示词。
-- `agents.launch` 只在**当前项目**里工作：派发前 `projects.select(projectId)` 并轮询 `projects.current.id`（最多 3s），`workingDirectory` 传项目路径；切换失败要立刻 `finishRun({error})`，不能把任务留在 running。
+- `agents.launch` 只在**当前项目**里工作：派发前 `projects.select(projectId)` 并轮询 `projects.current.id`（最多 3s）；切换失败要立刻 `finishRun({error})`，不能把任务留在 running。`workingDirectory` **只在本地项目上传**（`locationKind === 'local'`）：宿主对云主机/SSH 项目会拒绝任何自定义目录（`Custom "workingDirectory" is only allowed for local projects.`），远端项目交给宿主用它自己的目录。
 - 报告只走 `todo_report` MCP 工具（`submitReport`）；不要试图从 session 事件里取最终消息——`sessions.turnFinished` 的载荷没有正文。
 - 会话事件：`sessions.onDidFinishTurn` 结束本轮（`cancelled` / `error` / `auth-required` 判失败），`sessions.onDidEndSession` 兜底仍在 running 的任务。用 `dispatch.sessionId` 反查任务，`sessionId` 在 launch 返回后才写入。
 - 取消：`sessions.cancel(itemId)` + `finishRun({stopReason:'cancelled'})`；不要把取消当成失败重试。

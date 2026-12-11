@@ -316,7 +316,7 @@ function selectionBar() {
     gap: 0.5,
     align: 'center',
     wrap: true,
-    padding: [0.55, 0.75],
+    padding: [0.75, 1],
     radius: 10,
     background: 'surfaceMuted',
     border: 'accent',
@@ -341,18 +341,18 @@ function selectionBar() {
       label: t('完成', 'Complete'),
       size: 'sm',
       disabled: count === 0,
-      onClick: () => {
+      onClick: guarded('complete selected', () => {
         const done = completeTasks(store, [...uiState.selected]);
         uiState.selected = [];
         commit({ toast: t(`已完成 ${done} 项`, `Completed ${done}`), kind: 'success' });
-      },
+      }),
     }),
     ui.button({
       label: t('顺延…', 'Move…'),
       size: 'sm',
       icon: 'lucide:sunrise',
       disabled: count === 0,
-      onClick: () => void moveTasksDialog([...uiState.selected]),
+      onClick: () => background('moveTasksDialog', moveTasksDialog([...uiState.selected])),
     }),
     ui.button({
       label: t('分配', 'Assign'),
@@ -363,7 +363,7 @@ function selectionBar() {
         const ids = [...uiState.selected];
         uiState.selected = [];
         refreshSurfaces();
-        void openAutoAssignDialog(ids);
+        background('openAutoAssignDialog', openAutoAssignDialog(ids));
       },
     }),
     ui.button({
@@ -372,7 +372,7 @@ function selectionBar() {
       variant: 'ghost',
       icon: 'lucide:trash-2',
       disabled: count === 0,
-      onClick: async () => {
+      onClick: guarded('delete selected', async () => {
         const ids = [...uiState.selected];
         const ok = await ui.confirm({
           title: t('删除选中', 'Delete selected'),
@@ -389,7 +389,7 @@ function selectionBar() {
           kind: 'info',
           actions: [{ label: t('撤销', 'Undo'), onClick: () => { restoreTasks(store, snapshots); commit(); } }],
         });
-      },
+      }),
     }),
     ui.iconButton({ icon: 'lucide:x', size: 'sm', tooltip: t('退出多选', 'Exit selection'), onClick: () => exitSelectMode() }),
   ]);
@@ -457,7 +457,7 @@ function saveSoon(delay = 350) {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void persist();
+    background('persist', persist());
   }, delay);
 }
 
@@ -523,9 +523,9 @@ async function saveDraftAsTemplate(draft) {
 function openTemplatesDialog() {
   let name = '';
   let rev = 0;
-  void ui.showDialog({
+  void showDialog({
     title: t('任务模板', 'Task templates'),
-    size: 'sm',
+    size: 'lg',
     render: ({ close, invalidate }) => {
       const templates = store.templates ?? [];
       return ui.column({ gap: 0.9, height: 480, width: 'fill' }, [
@@ -631,9 +631,9 @@ function openTemplatesDialog() {
 function openViewsDialog() {
   let name = '';
   let rev = 0;
-  void ui.showDialog({
+  void showDialog({
     title: t('保存的筛选', 'Saved filters'),
-    size: 'sm',
+    size: 'lg',
     render: ({ close, invalidate }) => {
       const views = store.settings.views ?? [];
       const projectLabel = value => value === 'all' ? t('全部项目', 'All projects') : projectName(value);
@@ -751,17 +751,41 @@ function currentGroups() {
 
 export async function activate(pluginCtx) {
   ctx = pluginCtx;
-  await loadStore();
+  try {
+    await loadStore();
+  } catch (error) {
+    // loadStore already falls back to an empty store; this is the belt to that braces.
+    store = createStore();
+    ready = true;
+    reportError('load store', error);
+  }
+  try {
+    registerContributions();
+  } catch (error) {
+    // Activation must never reject: a registration that failed still leaves the rest of the plugin
+    // reachable, and the user gets a toast instead of a "plugin crashed" state.
+    ready = true;
+    reportError('activate', error);
+  }
+  try {
+    await startBackgroundWork();
+  } catch (error) {
+    ready = true;
+    reportError('activate', error);
+  }
+}
+
+function registerContributions() {
   readSettings();
 
   ctx.subscriptions.push(boardRegistration, panelRegistration, sectionRegistration);
 
-  ctx.subscriptions.push(commands.register(CMD.openBoard, () => openBoard()));
-  ctx.subscriptions.push(commands.register(CMD.openPanel, () => panels.open(PANEL_ID)));
-  ctx.subscriptions.push(commands.register(CMD.quickAdd, () => void quickAddDialog()));
+  ctx.subscriptions.push(commands.register(CMD.openBoard, () => background('openBoard', openBoard())));
+  ctx.subscriptions.push(commands.register(CMD.openPanel, () => background('open panel', panels.open(PANEL_ID))));
+  ctx.subscriptions.push(commands.register(CMD.quickAdd, () => background('quickAddDialog', quickAddDialog())));
   ctx.subscriptions.push(commands.register(CMD.addToToday, () => openEditor(null, dayKey())));
   ctx.subscriptions.push(commands.register(CMD.data, () => openDataDialog()));
-  ctx.subscriptions.push(commands.register(CMD.tapd, () => void openTapdImportDialog()));
+  ctx.subscriptions.push(commands.register(CMD.tapd, () => background('openTapdImportDialog', openTapdImportDialog())));
 
   ctx.subscriptions.push(config.onDidChange(guarded('config change', () => {
     readSettings();
@@ -777,15 +801,25 @@ export async function activate(pluginCtx) {
   }
 
   statusItem = statusBar.create(STATUS_ID);
-  statusItem.onClick = () => void openBoard();
+  statusItem.onClick = () => background('openBoard', openBoard());
   ctx.subscriptions.push(statusItem);
+}
 
-  await reconcileRunsOnStart();
+async function startBackgroundWork() {
+  try {
+    await reconcileRunsOnStart();
+  } catch (error) {
+    reportError('reconcile runs', error);
+  }
   if (pauseAllTimers(store)) saveSoon(0);
   startTimerTicker();
   startReminderTimer();
-  setTimeout(() => { void checkDailyReminder(); }, 2000)?.unref?.();
-  await maybeRollover();
+  setTimeout(() => { background('checkDailyReminder', checkDailyReminder()); }, 2000)?.unref?.();
+  try {
+    await maybeRollover();
+  } catch (error) {
+    reportError('rollover', error);
+  }
   store.settings.lastOpenedDay = dayKey();
   saveSoon(0);
   updateStatusBar();
@@ -796,7 +830,7 @@ export async function activate(pluginCtx) {
   try {
     if ((await ctx.globalState.get('openedOnce')) !== true) {
       await ctx.globalState.set('openedOnce', true);
-      setTimeout(() => { void openBoard(); }, 1500);
+      setTimeout(() => { background('openBoard', openBoard()); }, 1500);
     }
   } catch {
     // no storage: the board is still reachable from the status bar and sidebar
@@ -805,7 +839,7 @@ export async function activate(pluginCtx) {
 
 function startReminderTimer() {
   if (reminderTimer) clearInterval(reminderTimer);
-  reminderTimer = setInterval(() => { void checkDailyReminder(); }, 5 * 60 * 1000);
+  reminderTimer = setInterval(() => { background('checkDailyReminder', checkDailyReminder()); }, 5 * 60 * 1000);
   reminderTimer?.unref?.();
 }
 
@@ -860,24 +894,34 @@ async function checkDailyReminder() {
 function startTimerTicker() {
   if (timerTicker) clearInterval(timerTicker);
   timerTicker = setInterval(() => {
-    if (runningTimerCount(store) > 0) refreshSurfaces();
+    try {
+      if (runningTimerCount(store) > 0) refreshSurfaces();
+    } catch (error) {
+      reportError('timer ticker', error);
+    }
   }, 30_000);
   timerTicker?.unref?.();
 }
 
 export function deactivate() {
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = null;
-  if (timerTicker) clearInterval(timerTicker);
-  timerTicker = null;
-  if (reminderTimer) clearInterval(reminderTimer);
-  reminderTimer = null;
-  if (autopilotTimer) clearInterval(autopilotTimer);
-  autopilotTimer = null;
-  if (autopilotStart) clearTimeout(autopilotStart);
-  autopilotStart = null;
-  surfaces.clear();
-  statusItem = null;
+  try {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    if (timerTicker) clearInterval(timerTicker);
+    timerTicker = null;
+    if (reminderTimer) clearInterval(reminderTimer);
+    reminderTimer = null;
+    if (autopilotTimer) clearInterval(autopilotTimer);
+    autopilotTimer = null;
+    if (autopilotStart) clearTimeout(autopilotStart);
+    autopilotStart = null;
+    if (autopilotTopUp) clearTimeout(autopilotTopUp);
+    autopilotTopUp = null;
+    surfaces.clear();
+    statusItem = null;
+  } catch (error) {
+    ctx?.log?.warn?.(`deactivate failed: ${error?.message ?? error}`);
+  }
 }
 
 async function maybeRollover() {
@@ -917,7 +961,7 @@ function updateStatusBar() {
       tooltip: t('今日待办', "Today's tasks"),
     });
   } catch (error) {
-    ctx?.log?.warn?.(`status bar failed: ${error?.message ?? error}`);
+    reportError('status bar', error);
   }
 }
 
@@ -932,16 +976,97 @@ function refreshSurfaces() {
   }
 }
 
+// ---------------------------------------------------------------- error reporting
+
+const errorReports = new Map();
+
+/**
+ * One toast per scope per 10 seconds. Everything here is best-effort: a failure while reporting a
+ * failure (toast, log) must never become the failure the user sees.
+ */
+function reportError(scope, error) {
+  const message = String(error?.message ?? error ?? 'unknown error');
+  try { ctx?.log?.warn?.(`${scope} failed: ${message}`); } catch { /* logging is best-effort */ }
+  try {
+    const now = Date.now();
+    if (now - (errorReports.get(scope) ?? 0) < 10_000) return;
+    errorReports.set(scope, now);
+    ui.toast(`${t('出错了', 'Something went wrong')} · ${scope}\n${message}`, { kind: 'error' });
+  } catch { /* a broken toast must not break the plugin */ }
+}
+
+/** Fire-and-forget for async work: rejections become a toast, never an unhandled rejection. */
+function background(scope, result) {
+  try {
+    if (result && typeof result.then === 'function') {
+      result.catch(error => reportError(scope, error));
+    }
+  } catch (error) {
+    reportError(scope, error);
+  }
+  return result;
+}
+
+/** ui.showDialog with a render that degrades to an alert instead of throwing inside the host. */
+function showDialog(options) {
+  const render = options.render;
+  const title = options.title ?? t('对话框', 'Dialog');
+  let pending;
+  try {
+    pending = ui.showDialog({
+      ...options,
+      render: args => {
+        try {
+          return render(args);
+        } catch (error) {
+          reportError(title, error);
+          return ui.column({ gap: 0.9, padding: 1 }, [
+            ui.alert({
+              kind: 'danger',
+              title: t('这个对话框没能打开', 'This dialog failed to render'),
+              description: String(error?.message ?? error),
+            }),
+            ui.row({ gap: 0.5, align: 'center' }, [
+              ui.row({ grow: 1 }),
+              ui.button({ label: t('关闭', 'Close'), size: 'md', onClick: () => args?.close?.(false) }),
+            ]),
+          ]);
+        }
+      },
+    });
+  } catch (error) {
+    reportError(title, error);
+    return undefined;
+  }
+  if (pending && typeof pending.catch === 'function') pending.catch(error => reportError(title, error));
+  return pending;
+}
+
+/**
+ * config.set is a host promise; callers never await it. A locked settings file (the host logs
+ * UnauthorizedAccessException) must become a toast, not an unhandled rejection.
+ */
+function setConfig(key, value) {
+  try {
+    const result = config.set(key, value);
+    if (result && typeof result.catch === 'function') result.catch(error => reportError('config', error));
+    return result;
+  } catch (error) {
+    reportError('config', error);
+    return undefined;
+  }
+}
+
 function guarded(label, callback) {
   return (...args) => {
     try {
       const result = callback(...args);
       if (result && typeof result.then === 'function') {
-        result.catch(error => ctx?.log?.warn?.(`${label} failed: ${error?.message ?? error}`));
+        result.catch(error => reportError(label, error));
       }
       return result;
     } catch (error) {
-      ctx?.log?.warn?.(`${label} failed: ${error?.message ?? error}`);
+      reportError(label, error);
     }
   };
 }
@@ -951,6 +1076,7 @@ function safeRender(label, render) {
     try {
       return render();
     } catch (error) {
+      reportError(label, error);
       return ui.column({ gap: 0.8, padding: 1.5 }, [
         ui.alert({
           kind: 'danger',
@@ -1011,17 +1137,17 @@ function renderLoading() {
 }
 
 function renderBoard(viewCtx) {
-  if (uiState.viewMode === 'week') return renderWeekBoard();
   const width = Number(viewCtx?.size?.width ?? 0);
   const compact = width > 0 && width < 660;
   const wide = width === 0 || width >= 1000;
+  if (uiState.viewMode === 'week') return renderWeekBoard({ compact, wide });
   const day = effectiveDay();
   const today = dayKey();
   const stats = dayStats(store, day);
   const { groups, doneTasks } = currentGroups();
 
   const body = ui.column({
-    gap: compact ? 1.2 : 1.6,
+    gap: compact ? 1.5 : 2,
     padding: compact ? [1.5, 1.25] : [2.5, 3],
     width: wide ? 880 : 'fill',
     grow: wide ? 0 : 1,
@@ -1030,6 +1156,7 @@ function renderBoard(viewCtx) {
     weekStrip(day, today),
     statsRow(stats, compact),
     rolloverBanner(day, today),
+    noticeStrip(),
     composerCard(compact),
     filtersRow(compact),
     selectionBar(),
@@ -1055,16 +1182,41 @@ function boardHeader(day, today, stats, compact) {
     stats.overdue > 0 ? t(`${stats.overdue} 项逾期`, `${stats.overdue} overdue`) : null,
   ].filter(Boolean).join(' · ');
 
-  return ui.column({ gap: 0.9 }, [
-    ui.row({ gap: 0.75, align: 'center', wrap: false }, [
-      ui.column({ gap: 0.3, grow: 1 }, [
-        ui.row({ gap: 0.5, align: 'center' }, [
-          ui.text(title, { variant: 'title' }),
-          isToday && stats.total > 0 ? ui.badge(`${stats.done}/${stats.total}`, { color: stats.open === 0 ? 'success' : 'accent' }) : null,
-          stats.focus > 0 ? ui.icon('lucide:flag', { size: 'xs', color: 'warning', tooltip: t('有今日焦点', 'focus set') }) : null,
-        ]),
-        ui.text(subtitle, { variant: 'caption', color: 'secondary', truncate: true }),
+  return ui.row({ gap: 0.5, align: 'center', wrap: false }, [
+    ui.column({ gap: 0.2, grow: 1 }, [
+      ui.row({ gap: 0.5, align: 'center' }, [
+        ui.text(title, { variant: 'title', truncate: true }),
+        isToday && stats.total > 0 ? ui.badge(`${stats.done}/${stats.total}`, { color: stats.open === 0 ? 'success' : 'accent' }) : null,
+        stats.focus > 0 ? ui.icon('lucide:flag', { size: 'xs', color: 'warning', tooltip: t('有今日焦点', 'focus set') }) : null,
       ]),
+      ui.text(subtitle, { variant: 'caption', color: 'secondary', truncate: true }),
+    ]),
+    // Secondary tools live in one muted cluster, so the header reads as three groups
+    // (title · tools · navigation) instead of eleven loose buttons.
+    ui.row({ gap: 0.15, align: 'center', padding: 0.2, radius: 8, background: 'surfaceMuted' }, [
+      ui.iconButton({
+        icon: 'lucide:calendar-days',
+        size: 'sm',
+        tooltip: t('周视图', 'Week view'),
+        onClick: () => { uiState.viewMode = 'week'; refreshSurfaces(); },
+      }),
+      ui.iconButton({
+        icon: 'lucide:check-check',
+        size: 'sm',
+        tooltip: uiState.selectMode ? t('退出多选', 'Exit selection') : t('多选', 'Select tasks'),
+        onClick: () => {
+          if (uiState.selectMode) exitSelectMode();
+          else { uiState.selectMode = true; uiState.selected = []; refreshSurfaces(); }
+        },
+      }),
+      ui.iconButton({
+        icon: 'lucide:shuffle',
+        size: 'sm',
+        tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
+        onClick: () => background('openAutoAssignDialog', openAutoAssignDialog()),
+      }),
+    ]),
+    ui.row({ gap: 0.15, align: 'center' }, [
       ui.iconButton({
         icon: 'lucide:chevron-left',
         size: 'sm',
@@ -1077,71 +1229,41 @@ function boardHeader(day, today, stats, compact) {
         tooltip: t('后一天', 'Next day'),
         onClick: () => goDay(addDays(day, 1)),
       }),
-      isToday ? null : ui.button({ label: t('回今天', 'Today'), variant: 'ghost', size: 'sm', onClick: () => goToday() }),
-      ui.iconButton({
-        icon: 'lucide:calendar-days',
-        size: 'sm',
-        tooltip: t('周视图', 'Week view'),
-        onClick: () => { uiState.viewMode = 'week'; refreshSurfaces(); },
-      }),
-      ui.iconButton({
-        icon: 'lucide:check-check',
-        size: 'sm',
-        tooltip: uiState.selectMode ? t('退出多选', 'Exit selection') : t('多选', 'Select tasks'),
-        onClick: () => {
-          if (uiState.selectMode) exitSelectMode();
-          else { uiState.selectMode = true; uiState.selected = []; refreshSurfaces(); }
-        },
-      }),
-      ui.iconButton({
-        icon: 'lucide:shuffle',
-        size: 'sm',
-        tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
-        onClick: () => void openAutoAssignDialog(),
-      }),
-      ui.iconButton({
-        icon: 'lucide:calendar-days',
-        size: 'sm',
-        tooltip: t('周视图', 'Week view'),
-        onClick: () => { uiState.viewMode = 'week'; refreshSurfaces(); },
-      }),
-      ui.iconButton({
-        icon: 'lucide:check-check',
-        size: 'sm',
-        tooltip: uiState.selectMode ? t('退出多选', 'Exit selection') : t('多选', 'Select tasks'),
-        onClick: () => {
-          if (uiState.selectMode) exitSelectMode();
-          else { uiState.selectMode = true; uiState.selected = []; refreshSurfaces(); }
-        },
-      }),
-      ui.iconButton({
-        icon: 'lucide:shuffle',
-        size: 'sm',
-        tooltip: t('随机分配今日待办', 'Distribute today’s tasks'),
-        onClick: () => void openAutoAssignDialog(),
-      }),
-      ui.button({
-        label: compact ? '' : t('新建', 'New'),
-        icon: 'lucide:plus',
-        variant: 'primary',
-        size: 'sm',
-        tooltip: t('新建待办', 'New task'),
-        onClick: () => openEditor(null, day),
-      }),
     ]),
+    isToday
+      ? null
+      : compact
+        ? ui.iconButton({
+          icon: 'lucide:calendar-check',
+          size: 'sm',
+          tooltip: t('回今天', 'Today'),
+          onClick: () => goToday(),
+        })
+        : ui.button({ label: t('回今天', 'Today'), variant: 'ghost', size: 'sm', onClick: () => goToday() }),
+    ui.button({
+      label: compact ? '' : t('新建', 'New'),
+      icon: 'lucide:plus',
+      variant: 'primary',
+      size: 'sm',
+      tooltip: t('新建待办', 'New task'),
+      onClick: () => openEditor(null, day),
+    }),
   ]);
 }
 
 function weekStrip(day, today) {
   const days = weekDays(day);
-  return ui.row({ gap: 0.4 }, days.map(date => {
+  return ui.row({ gap: 0.35, align: 'center' }, days.map(date => {
     const selected = date === day;
     const isToday = date === today;
     const stats = dayStats(store, date);
+    const accent = selected || isToday;
+    // Identical structure in every cell keeps the strip perfectly level: same
+    // variants, same dot slot (an empty box when there is nothing to show).
     return ui.column({
       key: `day:${date}`,
-      gap: 0.15,
-      padding: [0.55, 0.1],
+      gap: 0.25,
+      padding: [0.75, 0.5],
       radius: 8,
       align: 'center',
       grow: 1,
@@ -1153,18 +1275,16 @@ function weekStrip(day, today) {
       ui.text(WEEKDAY_SHORT[weekdayOf(date)], {
         variant: 'caption',
         align: 'center',
-        color: selected || isToday ? 'accent' : 'muted',
+        color: accent ? 'accent' : 'muted',
       }),
       ui.text(String(dayNumber(date)), {
-        variant: isToday ? 'heading' : 'body',
+        variant: 'body',
         align: 'center',
-        color: selected ? 'default' : 'secondary',
+        color: accent ? 'default' : 'secondary',
       }),
-      ui.text(stats.open > 0 ? '•' : '·', {
-        variant: 'caption',
-        align: 'center',
-        color: stats.open > 0 ? 'accent' : 'muted',
-      }),
+      stats.open > 0
+        ? ui.column({ width: 4, height: 4, radius: 999, background: accent ? 'accent' : 'secondary' })
+        : ui.column({ width: 4, height: 4 }),
     ]);
   }));
 }
@@ -1188,12 +1308,12 @@ function statsRow(stats, compact) {
       `est. ${formatMinutes(capacity.planned)}${capacity.capacity ? ` / ${formatMinutes(capacity.capacity)}` : ''}${capacity.over ? ` · ${formatMinutes(capacity.overBy)} over` : capacity.capacity ? ` · ${formatMinutes(Math.max(0, capacity.capacity - capacity.planned))} left` : ''}${capacity.spent ? ` · tracked ${formatMinutes(capacity.spent)}` : ''}${queue ? ` · queue ${queue}${capacityWaiting ? ` (capacity ${capacityWaiting})` : ''}` : ''}`,
     )
     : '';
-  return ui.column({ gap: 0.35 }, [
-    ui.row({ gap: 0.75, align: 'center' }, [
+  return ui.column({ gap: 0.6 }, [
+    ui.row({ gap: 0.6, align: 'center' }, [
       ui.progress({
         max: total,
         value: done,
-        height: 4,
+        height: 6,
         level: done === total ? 'success' : 'accent',
         grow: 1,
       }),
@@ -1203,9 +1323,9 @@ function statsRow(stats, compact) {
       }),
     ]),
     capacityText
-      ? ui.row({ gap: 0.35, align: 'center' }, [
+      ? ui.row({ gap: 0.5, align: 'center' }, [
         ui.icon('lucide:clock-3', { size: 'xs', color: capacity.over ? 'warning' : 'muted' }),
-        ui.text(capacityText, { variant: 'caption', color: capacity.over ? 'warning' : 'muted' }),
+        ui.text(capacityText, { variant: 'caption', color: capacity.over ? 'warning' : 'muted', grow: 1 }),
       ])
       : null,
   ]);
@@ -1217,10 +1337,10 @@ function rolloverBanner(day, today) {
   const candidates = rolloverCandidates(store, today);
   if (!candidates.length) return null;
   return ui.row({
-    gap: 0.6,
+    gap: 0.75,
     align: 'center',
     wrap: true,
-    padding: [0.7, 0.9],
+    padding: [1, 1.25],
     radius: 10,
     background: 'surfaceMuted',
     border: 'subtle',
@@ -1230,9 +1350,104 @@ function rolloverBanner(day, today) {
       t(`${candidates.length} 项还留在之前的日子`, `${candidates.length} task(s) left on earlier days`),
       { variant: 'caption', color: 'secondary', grow: 1 },
     ),
-    ui.button({ label: t('顺延到今天', 'Carry to today'), size: 'sm', variant: 'primary', onClick: () => carryAll() }),
-    ui.button({ label: t('先不管', 'Later'), size: 'sm', variant: 'ghost', onClick: () => dismissRollover() }),
+    ui.button({ label: t('顺延到今天', 'Carry to today'), size: 'sm', variant: 'primary', onClick: guarded('carry over', () => carryAll()) }),
+    ui.button({ label: t('先不管', 'Later'), size: 'sm', variant: 'ghost', onClick: guarded('dismiss rollover', () => dismissRollover()) }),
   ]);
+}
+
+/**
+ * Pinned strip: review / overdue / blocked / capacity stay on the board until the user hides them
+ * for the day. A toast disappears after a few seconds; this does not, and it survives a reload.
+ */
+function noticeStrip() {
+  const today = dayKey();
+  if (store.settings.noticeDismissed === today) return null;
+  const digest = dailyDigest(store, today);
+  const chips = [];
+  if (digest.review.length) {
+    chips.push({
+      key: 'review',
+      icon: 'lucide:flask-conical',
+      tone: 'warning',
+      text: t(`${digest.review.length} 项待复核`, `${digest.review.length} to review`),
+      tooltip: t('打开第一份执行报告', 'Open the first run report'),
+      onClick: () => openReportDialog(digest.review[0].id),
+    });
+  }
+  if (digest.overdue.length) {
+    chips.push({
+      key: 'overdue',
+      icon: 'lucide:alarm-clock',
+      tone: 'danger',
+      text: t(`${digest.overdue.length} 项逾期`, `${digest.overdue.length} overdue`),
+      tooltip: t('已过截止日期，仍未完成', 'Past the due date and still open'),
+    });
+  }
+  if (digest.blocked.length) {
+    chips.push({
+      key: 'blocked',
+      icon: 'lucide:ban',
+      tone: 'warning',
+      text: t(`${digest.blocked.length} 项阻塞`, `${digest.blocked.length} blocked`),
+    });
+  }
+  if (digest.capacity.over) {
+    chips.push({
+      key: 'capacity',
+      icon: 'lucide:gauge',
+      tone: 'warning',
+      text: t(`容量超 ${formatMinutes(digest.capacity.overBy)}`, `${formatMinutes(digest.capacity.overBy)} over capacity`),
+    });
+  }
+  if (!chips.length) return null;
+  return ui.row({
+    key: 'notice',
+    gap: 0.5,
+    align: 'center',
+    wrap: true,
+    padding: [0.6, 0.75],
+    radius: 10,
+    background: 'surfaceMuted',
+    border: 'subtle',
+  }, [
+    ui.icon('lucide:pin', { size: 'sm', color: 'accent' }),
+    ...chips.map(chip => (chip.onClick
+      ? ui.row({
+        key: `notice:${chip.key}`,
+        gap: 0.35,
+        align: 'center',
+        padding: [0.25, 0.6],
+        radius: 999,
+        border: 'subtle',
+        tooltip: chip.tooltip ?? '',
+        onClick: guarded(`notice ${chip.key}`, chip.onClick),
+      }, [
+        ui.icon(chip.icon, { size: 'xs', color: chip.tone }),
+        ui.text(chip.text, { variant: 'caption', color: chip.tone }),
+      ])
+      : ui.row({
+        key: `notice:${chip.key}`,
+        gap: 0.35,
+        align: 'center',
+        padding: [0.25, 0.3],
+        tooltip: chip.tooltip ?? '',
+      }, [
+        ui.icon(chip.icon, { size: 'xs', color: chip.tone }),
+        ui.text(chip.text, { variant: 'caption', color: chip.tone }),
+      ]))),
+    ui.row({ grow: 1 }),
+    ui.button({
+      label: t('今天不再提示', 'Hide for today'),
+      size: 'sm',
+      variant: 'ghost',
+      onClick: () => dismissNotices(),
+    }),
+  ]);
+}
+
+function dismissNotices() {
+  store.settings.noticeDismissed = dayKey();
+  commit({ toast: t('今天的提醒先收起来了', 'Notices hidden for today'), kind: 'info' });
 }
 
 function composerCard(compact) {
@@ -1244,7 +1459,7 @@ function composerCard(compact) {
     `添加到「${projectName(projectId)}」· 支持 明天 / #项目 / !重要 / ~截止`,
     `Add to "${projectName(projectId)}" · try tomorrow / #project / !important / ~due`,
   );
-  return ui.column({ gap: 0.45, padding: compact ? 0.85 : 1, radius: 10, background: 'surfaceMuted' }, [
+  return ui.column({ gap: 0.75, padding: compact ? 1.25 : 1.5, radius: 10, background: 'surfaceMuted' }, [
     ui.row({ gap: 0.5, align: 'center' }, [
       ui.icon('lucide:plus', { size: 'sm', color: 'muted' }),
       ui.input({
@@ -1253,34 +1468,42 @@ function composerCard(compact) {
         rev: composer.rev,
         grow: 1,
         onChange: value => { composer.text = value; },
-        onSubmit: value => { composer.text = value; submitComposer(); },
+        onSubmit: guarded('add task', value => { composer.text = value; submitComposer(); }),
       }),
       ui.button({
         label: t('添加', 'Add'),
         variant: 'primary',
-        size: 'sm',
+        size: 'md',
         disabled: !String(composer.text ?? '').trim(),
-        onClick: () => submitComposer(),
+        onClick: guarded('add task', () => submitComposer()),
       }),
     ]),
-    ui.row({ gap: 0.5, align: 'center', wrap: true }, [
-      ui.select({
-        options: projectOptions(),
-        value: projectId,
-        width: compact ? 128 : 148,
-        onChange: value => { composer.projectId = value; refreshSurfaces(); },
-      }),
-      ui.select({
-        options: DUE_OPTIONS,
-        value: composer.due,
-        width: compact ? 112 : 128,
-        onChange: value => { composer.due = value; },
-      }),
-      ui.row({ grow: 1 }),
-      ui.row({ gap: 0.35, align: 'center' }, [
-        ui.kbd(['Enter']),
-        ui.text(t('创建', 'create'), { variant: 'caption', color: 'muted' }),
+    ui.row({ gap: 0.6, align: 'center', wrap: false }, [
+      ui.row({ gap: 0.3, align: 'center' }, [
+        ui.icon('lucide:folder', { size: 'xs', color: 'muted' }),
+        ui.select({
+          options: projectOptions(),
+          value: projectId,
+          width: compact ? 120 : 150,
+          onChange: value => { composer.projectId = value; refreshSurfaces(); },
+        }),
       ]),
+      ui.row({ gap: 0.3, align: 'center' }, [
+        ui.icon('lucide:calendar-clock', { size: 'xs', color: 'muted' }),
+        ui.select({
+          options: DUE_OPTIONS,
+          value: composer.due,
+          width: compact ? 108 : 126,
+          onChange: value => { composer.due = value; },
+        }),
+      ]),
+      compact ? null : ui.row({ grow: 1 }),
+      compact
+        ? null
+        : ui.row({ gap: 0.35, align: 'center' }, [
+          ui.kbd(['Enter']),
+          ui.text(t('创建', 'create'), { variant: 'caption', color: 'muted' }),
+        ]),
     ]),
   ]);
 }
@@ -1339,17 +1562,43 @@ function filtersRow(compact) {
   })();
   const allCount = tasksOn(store, day, { filter: uiState.filter, query: uiState.query }).length;
 
-  return ui.row({ gap: 0.6, align: 'center', wrap: true }, [
-    ui.segmented({
-      options: [
-        { value: 'open', label: t('待办', 'Open') },
-        { value: 'all', label: t('全部', 'All') },
-        { value: 'done', label: t('完成', 'Done') },
-      ],
-      value: uiState.filter,
-      onChange: value => { uiState.filter = value; uiState.selected = []; refreshSurfaces(); },
-    }),
-    ui.row({ gap: 0.4, align: 'center', wrap: true, grow: 1 }, [
+  return ui.column({ gap: 0.75 }, [
+    // Controls get their own line; the chips get theirs. Mixing a segmented control,
+    // chips, a search field and two icon buttons in one wrapping row was what made
+    // this strip look crowded and jump between one and three lines.
+    ui.row({ gap: 0.6, align: 'center', wrap: false }, [
+      ui.segmented({
+        options: [
+          { value: 'open', label: t('待办', 'Open') },
+          { value: 'all', label: t('全部', 'All') },
+          { value: 'done', label: t('完成', 'Done') },
+        ],
+        value: uiState.filter,
+        onChange: value => { uiState.filter = value; uiState.selected = []; refreshSurfaces(); },
+      }),
+      ui.row({ grow: 1 }),
+      compact
+        ? null
+        : ui.search({
+          placeholder: t('搜索', 'Search'),
+          value: uiState.query,
+          width: 160,
+          onChange: value => { uiState.query = value; uiState.selected = []; refreshSurfaces(); },
+        }),
+      ui.iconButton({
+        icon: 'lucide:list-filter',
+        size: 'sm',
+        tooltip: t('保存的筛选', 'Saved filters'),
+        onClick: () => openViewsDialog(),
+      }),
+      ui.iconButton({
+        icon: 'lucide:layout-template',
+        size: 'sm',
+        tooltip: t('任务模板', 'Task templates'),
+        onClick: () => openTemplatesDialog(),
+      }),
+    ]),
+    ui.row({ gap: 0.5, align: 'center', wrap: true }, [
       projectChip('all', t('全部', 'All'), allCount, 'secondary', uiState.project === 'all'),
       ...store.projects.map(project => projectChip(
         project.id,
@@ -1361,7 +1610,7 @@ function filtersRow(compact) {
       ui.row({
         gap: 0.3,
         align: 'center',
-        padding: [0.25, 0.55],
+        padding: [0.5, 1.25],
         radius: 999,
         border: 'subtle',
         onClick: () => openProjectsDialog(),
@@ -1371,24 +1620,6 @@ function filtersRow(compact) {
         ui.text(t('项目', 'Project'), { variant: 'caption', color: 'muted' }),
       ]),
     ]),
-    compact ? null : ui.search({
-      placeholder: t('搜索', 'Search'),
-      value: uiState.query,
-      width: 150,
-      onChange: value => { uiState.query = value; uiState.selected = []; refreshSurfaces(); },
-    }),
-    ui.iconButton({
-      icon: 'lucide:list-filter',
-      size: 'sm',
-      tooltip: t('保存的筛选', 'Saved filters'),
-      onClick: () => openViewsDialog(),
-    }),
-    ui.iconButton({
-      icon: 'lucide:layout-template',
-      size: 'sm',
-      tooltip: t('任务模板', 'Task templates'),
-      onClick: () => openTemplatesDialog(),
-    }),
   ]);
 }
 
@@ -1397,7 +1628,7 @@ function projectChip(projectId, name, count, color, selected) {
     key: `chip:${projectId}`,
     gap: 0.35,
     align: 'center',
-    padding: [0.25, 0.6],
+    padding: [0.5, 1.25],
     radius: 999,
     border: selected ? 'accent' : 'subtle',
     background: selected ? 'surfaceMuted' : undefined,
@@ -1410,8 +1641,8 @@ function projectChip(projectId, name, count, color, selected) {
 }
 
 function groupBlock(group, compact) {
-  return ui.column({ key: `group:${group.project.id}`, gap: 0.2 }, [
-    ui.row({ gap: 0.5, align: 'center', padding: [0.2, 0.5] }, [
+  return ui.column({ key: `group:${group.project.id}`, gap: 1 }, [
+    ui.row({ gap: 0.5, align: 'center', padding: [0.35, 0.75] }, [
       projectDot(group.project.color),
       ui.text(group.project.name, { variant: 'caption', color: 'secondary' }),
       ui.text(`${group.open}${group.done ? ` · ${t(`${group.done} 已完成`, `${group.done} done`)}` : ''}`, {
@@ -1423,7 +1654,7 @@ function groupBlock(group, compact) {
           icon: 'lucide:link-2',
           size: 'sm',
           tooltip: t(`切换到代码项目「${group.project.bindingProjectName || group.project.bindingProjectId}」`, `Switch to ${group.project.bindingProjectName || group.project.bindingProjectId}`),
-          onClick: () => void switchToBoundProject(group.project.id),
+          onClick: () => background('switchToBoundProject', switchToBoundProject(group.project.id)),
         })
         : null,
       ui.row({ grow: 1 }),
@@ -1434,7 +1665,8 @@ function groupBlock(group, compact) {
         onClick: () => { uiState.composer.projectId = group.project.id; openEditor(null, effectiveDay(), group.project.id); },
       }),
     ]),
-    ...group.tasks.map(task => taskRow(task, { grouped: true, compact })),
+    // Rows keep a tight rhythm of their own; the group header breathes above them.
+    ui.column({ gap: 0.5 }, group.tasks.map(task => taskRow(task, { grouped: true, compact }))),
   ]);
 }
 
@@ -1442,7 +1674,6 @@ function taskRow(task, options = {}) {
   const today = dayKey();
   const due = dueState(task, today);
   const done = task.done;
-  const run = runLabel(task);
   const selecting = uiState.selectMode;
   const selected = selecting && uiState.selected.includes(task.id);
 
@@ -1460,20 +1691,8 @@ function taskRow(task, options = {}) {
   if (!done && task.carried > 0) {
     meta.push(ui.text(t(`顺延 ${task.carried} 次`, `carried ${task.carried}×`), { variant: 'caption', color: 'warning' }));
   }
-  if (task.notes) {
-    meta.push(ui.icon('lucide:notebook-pen', { size: 'xs', color: 'muted', tooltip: t('有备注', 'has notes') }));
-  }
-  if (task.repeat) {
-    meta.push(ui.text(repeatLabel(task.repeat), { variant: 'caption', color: 'muted' }));
-  }
   if (task.estimate) {
     meta.push(ui.text(formatMinutes(task.estimate), { variant: 'caption', color: 'muted' }));
-  }
-  if (task.tags?.length) {
-    meta.push(ui.text(task.tags.map(tag => `#${tag}`).join(' '), { variant: 'caption', color: 'muted', truncate: true }));
-  }
-  if (task.blocked) {
-    meta.push(ui.badge(blockedLabel(task.blocked), { color: task.blocked === 'blocked' ? 'danger' : 'warning' }));
   }
   const tracked = elapsedSeconds(task);
   if (tracked > 0 || task.timerStartedAt) {
@@ -1489,34 +1708,51 @@ function taskRow(task, options = {}) {
       ui.text(`${checked}/${task.checklist.length}`, { variant: 'caption', color: 'muted' }),
     ]));
   }
+  if (task.repeat) {
+    meta.push(ui.text(repeatLabel(task.repeat), { variant: 'caption', color: 'muted' }));
+  }
+  if (task.tags?.length) {
+    meta.push(ui.text(task.tags.map(tag => `#${tag}`).join(' '), { variant: 'caption', color: 'muted', truncate: true }));
+  }
+  // State markers stay plain captions: a badge here made rows taller than their
+  // neighbours and pushed the meta line onto a second row on narrow boards.
+  if (task.blocked) {
+    meta.push(ui.text(blockedLabel(task.blocked), {
+      variant: 'caption',
+      color: task.blocked === 'blocked' ? 'danger' : 'warning',
+    }));
+  }
+  if (task.notes) {
+    meta.push(ui.icon('lucide:notebook-pen', { size: 'xs', color: 'muted', tooltip: t('有备注', 'has notes') }));
+  }
   if (task.execution === 'manual') {
-    meta.push(ui.text(t('仅手动', 'manual'), { variant: 'caption', color: 'muted' }));
+    meta.push(ui.icon('lucide:hand', { size: 'xs', color: 'muted', tooltip: t('仅手动执行', 'manual only') }));
   }
   if (task.dispatch?.assignment?.name && (task.dispatch.state === 'none' || task.dispatch.state === 'queued')) {
-    meta.push(ui.text(`→ ${task.dispatch.assignment.name}`, { variant: 'caption', color: 'muted' }));
-  }
-  if (run) {
-    meta.push(ui.badge(run.text, { color: run.tone }));
-  } else if (task.dispatch?.assignment?.name && !done) {
     meta.push(ui.text(`→ ${task.dispatch.assignment.name}`, { variant: 'caption', color: 'muted', truncate: true }));
   }
 
-  return ui.column({ key: `task:${task.id}`, gap: 0.15 }, [
+  return ui.column({ key: `task:${task.id}`, gap: 0.25 }, [
     ui.row({
       gap: 0.6,
       align: 'center',
-      padding: [0.55, 0.5],
+      padding: [0.75, 0.75],
       radius: 6,
       dragId: done ? undefined : task.id,
-      onDrop: done ? undefined : draggedId => onTaskDropped(draggedId, task.id),
+      onDrop: done ? undefined : guarded('reorder', draggedId => onTaskDropped(draggedId, task.id)),
     }, [
+      // Fixed 24px slot: the checkbox column lines up with every title, whether the
+      // row is in select mode, done, or plain.
       ui.row({
-        padding: 0.25,
+        width: 24,
+        justify: 'center',
+        align: 'center',
+        padding: 0.15,
         radius: 999,
         tooltip: selecting
           ? (selected ? t('取消选择', 'Deselect') : t('选择', 'Select'))
           : (done ? t('标记未完成', 'Mark as open') : t('完成', 'Complete')),
-        onClick: () => (selecting ? toggleSelect(task.id) : toggleTask(task.id)),
+        onClick: guarded('toggle task', () => (selecting ? toggleSelect(task.id) : toggleTask(task.id))),
       }, [
         selecting
           ? ui.icon(selected ? 'lucide:check' : 'lucide:square', {
@@ -1529,9 +1765,9 @@ function taskRow(task, options = {}) {
           }),
       ]),
       ui.column({
-        gap: 0.15,
+        gap: 0.25,
         grow: 1,
-        onClick: () => (selecting ? toggleSelect(task.id) : openEditor(task.id, task.day)),
+        onClick: guarded('open task', () => (selecting ? toggleSelect(task.id) : openEditor(task.id, task.day))),
         tooltip: task.notes ? task.notes : '',
       }, [
         ui.row({ gap: 0.4, align: 'center' }, [
@@ -1556,7 +1792,7 @@ function taskRow(task, options = {}) {
             : null,
         ]),
         meta.length
-          ? ui.row({ gap: 0.5, align: 'center', wrap: true }, meta)
+          ? ui.row({ gap: 0.6, align: 'center', wrap: true }, meta)
           : null,
       ]),
       !done && isRunnable(task)
@@ -1564,7 +1800,7 @@ function taskRow(task, options = {}) {
           icon: 'lucide:play',
           size: 'sm',
           tooltip: t('派发执行', 'Run with an agent'),
-          onClick: () => startTask(task.id),
+          onClick: () => background('start task', startTask(task.id)),
         })
         : null,
       taskActions(task, done),
@@ -1590,30 +1826,34 @@ function runRow(task) {
   } else if (dispatch.state === 'review') {
     actions.push(
       ui.button({ label: t('通过', 'Accept'), size: 'sm', variant: 'primary', icon: 'lucide:check', onClick: () => acceptTask(task.id) }),
-      ui.button({ label: t('打回', 'Send back'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => void openRejectDialog(task.id) }),
+      ui.button({ label: t('打回', 'Send back'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => background('openRejectDialog', openRejectDialog(task.id)) }),
     );
   } else if (dispatch.state === 'failed' || dispatch.state === 'rework') {
-    actions.push(ui.button({ label: t('重试', 'Retry'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => startTask(task.id) }));
+    actions.push(ui.button({ label: t('重试', 'Retry'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => background('start task', startTask(task.id)) }));
   }
   if (dispatch.report) {
     actions.unshift(ui.button({ label: t('报告', 'Report'), size: 'sm', variant: 'ghost', icon: 'lucide:file-text', onClick: () => openReportDialog(task.id) }));
   }
   const detail = dispatch.state === 'failed'
-    ? (dispatch.error || t('执行失败', 'Run failed'))
-    : dispatch.state === 'accepted'
-      ? t(`${dispatch.agentName || 'Agent'} · 已验收`, `${dispatch.agentName || 'Agent'} · accepted`)
-      : t(`${dispatch.agentName || 'Agent'} · 第 ${dispatch.attempts} 次`, `${dispatch.agentName || 'Agent'} · attempt ${dispatch.attempts}`);
+    ? (dispatch.error || t('查看错误后重试', 'Check the error and retry'))
+    : t(`${dispatch.agentName || 'Agent'} · 第 ${dispatch.attempts} 次`, `${dispatch.agentName || 'Agent'} · attempt ${dispatch.attempts}`);
   return ui.row({
     gap: 0.5,
     align: 'center',
     wrap: true,
-    padding: [0.15, 0.5],
+    padding: [0.35, 0.75],
   }, [
+    // Inset so the strip hangs under the title column, not under the checkbox.
+    ui.column({ width: 26 }),
     ui.row({ gap: 0.35, align: 'center', grow: 1 }, [
       ui.icon(
         dispatch.state === 'running' ? 'lucide:loader' : dispatch.state === 'review' ? 'lucide:flask-conical' : 'lucide:corner-down-right',
         { size: 'xs', color: label.tone === 'danger' ? 'danger' : label.tone === 'success' ? 'success' : 'accent' },
       ),
+      // The state word lives here now (one place, one height) instead of as a badge
+      // inside the task's meta line.
+      ui.text(label.text, { variant: 'caption', color: label.tone === 'muted' ? 'muted' : label.tone }),
+      ui.text('·', { variant: 'caption', color: 'muted' }),
       ui.text(detail, { variant: 'caption', color: dispatch.state === 'failed' ? 'danger' : 'secondary', truncate: true }),
     ]),
     ...actions,
@@ -1642,7 +1882,7 @@ function taskActions(task, done) {
     {
       label: t('移到日期…', 'Move to date…'),
       icon: 'lucide:calendar-days',
-      onSelect: () => void moveTasksDialog([task.id]),
+      onSelect: () => background('moveTasksDialog', moveTasksDialog([task.id])),
     },
     task.timerStartedAt
       ? { label: t('暂停计时', 'Pause timer'), icon: 'lucide:pause', onSelect: () => { pauseTimer(store, task.id); commit({ toast: t('已暂停计时', 'Timer paused'), kind: 'info' }); } }
@@ -1663,20 +1903,15 @@ function taskActions(task, done) {
     done ? null : {
       label: t('派发给 Agent…', 'Run with an agent…'),
       icon: 'lucide:play',
-      onSelect: () => void openDispatchDialog(task.id),
+      onSelect: () => background('openDispatchDialog', openDispatchDialog(task.id)),
     },
     done ? null : {
       label: t('执行设置', 'Run settings'),
       icon: 'lucide:settings-2',
-      onSelect: () => void openDispatchDialog(task.id, { configureOnly: true }),
+      onSelect: () => background('openDispatchDialog', openDispatchDialog(task.id, { configureOnly: true })),
     },
     done ? null : { label: t('从执行池随机分配', 'Assign from the pool'), icon: 'lucide:shuffle', onSelect: () => openAssignTask(task.id) },
     { label: t('执行池…', 'Assignment pool…'), icon: 'lucide:layers', onSelect: () => openPoolDialog() },
-    done ? null : {
-      label: t('按执行池随机分配', 'Assign from the pool'),
-      icon: 'lucide:shuffle',
-      onSelect: () => openAssignTask(task.id),
-    },
     done ? null : {
       label: task.execution === 'manual'
         ? t('允许自动执行', 'Allow autopilot')
@@ -1694,7 +1929,7 @@ function taskActions(task, done) {
       ? { label: t('通过复核', 'Accept run'), icon: 'lucide:check', onSelect: () => acceptTask(task.id) }
       : null,
     task.dispatch?.state === 'review'
-      ? { label: t('打回重做', 'Send back'), icon: 'lucide:rotate-ccw', onSelect: () => void openRejectDialog(task.id) }
+      ? { label: t('打回重做', 'Send back'), icon: 'lucide:rotate-ccw', onSelect: () => background('openRejectDialog', openRejectDialog(task.id)) }
       : null,
     task.dispatch?.state === 'running'
       ? { label: t('取消执行', 'Cancel run'), icon: 'lucide:x', onSelect: () => cancelTask(task.id) }
@@ -1749,7 +1984,7 @@ async function moveTasksDialog(taskIds) {
   const ids = [...(taskIds ?? [])].filter(Boolean);
   if (!ids.length) return;
   const draft = { day: addDays(dayKey(), 1), rev: 0 };
-  void ui.showDialog({
+  void showDialog({
     title: t('移到日期', 'Move to date'),
     size: 'sm',
     render: ({ close, invalidate }) => ui.column({ gap: 0.9, width: 'fill' }, [
@@ -1795,7 +2030,7 @@ async function moveTasksDialog(taskIds) {
   });
 }
 
-function renderWeekBoard() {
+function renderWeekBoard(layout = {}) {
   return renderWeekBoardView({
     ui,
     t,
@@ -1817,21 +2052,31 @@ function renderWeekBoard() {
     goToday,
     refreshSurfaces,
     boardFooter,
+    addDays,
+    reportError,
+    compact: layout.compact === true,
+    wide: layout.wide !== false,
   });
 }
 
 function boardFooter() {
-  return ui.row({ gap: 0.6, align: 'center', wrap: true, padding: [0.5, 0] }, [
-    ui.text(
-      t('每天只计划当天的事，杂活放进「杂活」。', 'Plan only today; keep chores in the Inbox project.'),
-      { variant: 'caption', color: 'muted', grow: 1 },
-    ),
-    ui.iconButton({ icon: 'lucide:layers', size: 'sm', tooltip: t('执行池', 'Assignment pool'), onClick: () => openPoolDialog() }),
-    ui.iconButton({ icon: 'lucide:shuffle', size: 'sm', tooltip: t('随机分配今日待办', 'Distribute today’s tasks'), onClick: () => void openAutoAssignDialog() }),
-    ui.iconButton({ icon: 'lucide:import', size: 'sm', tooltip: t('从 TAPD 导入需求', 'Import TAPD stories'), onClick: () => void openTapdImportDialog() }),
-    ui.iconButton({ icon: 'lucide:arrow-left-right', size: 'sm', tooltip: t('导入 / 导出', 'Import / export'), onClick: () => openDataDialog() }),
-    ui.iconButton({ icon: 'lucide:folder', size: 'sm', tooltip: t('管理项目', 'Manage projects'), onClick: () => openProjectsDialog() }),
-    ui.iconButton({ icon: 'lucide:settings-2', size: 'sm', tooltip: t('设置', 'Settings'), onClick: () => openSettingsDialog() }),
+  return ui.column({ gap: 0.75, padding: [1, 0] }, [
+    ui.divider(),
+    ui.row({ gap: 0.75, align: 'center', wrap: false }, [
+      ui.text(
+        t('每天只计划当天的事，杂活放进「杂活」。', 'Plan only today; keep chores in the Inbox project.'),
+        { variant: 'caption', color: 'muted', grow: 1, truncate: true },
+      ),
+      // One tight icon cluster instead of six loose buttons at the end of the row.
+      ui.row({ gap: 0.15, align: 'center' }, [
+        ui.iconButton({ icon: 'lucide:layers', size: 'sm', tooltip: t('执行池', 'Assignment pool'), onClick: () => openPoolDialog() }),
+        ui.iconButton({ icon: 'lucide:shuffle', size: 'sm', tooltip: t('随机分配今日待办', 'Distribute today’s tasks'), onClick: () => background('openAutoAssignDialog', openAutoAssignDialog()) }),
+        ui.iconButton({ icon: 'lucide:import', size: 'sm', tooltip: t('从 TAPD 导入需求', 'Import TAPD stories'), onClick: () => background('openTapdImportDialog', openTapdImportDialog()) }),
+        ui.iconButton({ icon: 'lucide:arrow-left-right', size: 'sm', tooltip: t('导入 / 导出', 'Import / export'), onClick: () => openDataDialog() }),
+        ui.iconButton({ icon: 'lucide:folder', size: 'sm', tooltip: t('管理项目', 'Manage projects'), onClick: () => openProjectsDialog() }),
+        ui.iconButton({ icon: 'lucide:settings-2', size: 'sm', tooltip: t('设置', 'Settings'), onClick: () => openSettingsDialog() }),
+      ]),
+    ]),
   ]);
 }
 
@@ -1846,41 +2091,39 @@ function renderPanel() {
     ? composer.projectId
     : defaultProjectId();
 
-  return ui.column({ gap: 0.6, padding: 0.8 }, [
-    ui.row({ gap: 0.4, align: 'center' }, [
+  return ui.column({ gap: 0.75, padding: 1 }, [
+    ui.row({ gap: 0.5, align: 'center' }, [
       ui.icon('lucide:list-todo', { size: 'sm', color: 'accent' }),
       ui.text(t('今日待办', "Today's tasks"), { variant: 'heading', grow: 1 }),
       stats.open > 0 ? ui.badge(String(stats.open), { color: stats.overdue > 0 ? 'warning' : 'accent' }) : null,
       ui.iconButton({ icon: 'lucide:plus', size: 'sm', tooltip: t('新建', 'New'), onClick: () => openEditor(null, today, projectId) }),
-      ui.iconButton({ icon: 'lucide:external-link', size: 'sm', tooltip: t('打开面板', 'Open board'), onClick: () => void openBoard() }),
+      ui.iconButton({ icon: 'lucide:external-link', size: 'sm', tooltip: t('打开面板', 'Open board'), onClick: () => background('openBoard', openBoard()) }),
     ]),
     stats.total > 0
-      ? ui.row({ gap: 0.5, align: 'center' }, [
-        ui.progress({ max: stats.total, value: stats.done, height: 3, level: stats.open === 0 ? 'success' : 'accent', grow: 1 }),
+      ? ui.row({ gap: 0.6, align: 'center' }, [
+        ui.progress({ max: stats.total, value: stats.done, height: 4, level: stats.open === 0 ? 'success' : 'accent', grow: 1 }),
         ui.text(`${stats.done}/${stats.total}`, { variant: 'caption', color: 'muted' }),
       ])
       : null,
-    ui.row({ gap: 0.4, align: 'center' }, [
-      ui.input({
-        placeholder: t('快速添加，回车创建', 'Quick add, press Enter'),
-        value: composer.text,
-        rev: composer.rev,
-        grow: 1,
-        onChange: value => { composer.text = value; },
-        onSubmit: value => { composer.text = value; submitComposer(); },
-      }),
-    ]),
+    ui.input({
+      placeholder: t('快速添加，回车创建', 'Quick add, press Enter'),
+      value: composer.text,
+      rev: composer.rev,
+      grow: 1,
+      onChange: value => { composer.text = value; },
+      onSubmit: guarded('add task', value => { composer.text = value; submitComposer(); }),
+    }),
     list.length === 0
       ? ui.column({ padding: [1.5, 0.5], align: 'center', gap: 0.4 }, [
         ui.icon('lucide:coffee', { size: 'lg', color: 'muted' }),
         ui.text(t('今天没有待办了', 'Nothing left today'), { variant: 'caption', color: 'muted' }),
         ui.button({ label: t('加一件', 'Add one'), size: 'sm', variant: 'ghost', onClick: () => openEditor(null, today, projectId) }),
       ])
-      : ui.column({ gap: 0.1 }, list.slice(0, PANEL_LIMIT).map(task => ui.row({
+      : ui.column({ gap: 0.25 }, list.slice(0, PANEL_LIMIT).map(task => ui.row({
         key: `panel:${task.id}`,
-        gap: 0.4,
+        gap: 0.5,
         align: 'center',
-        padding: [0.3, 0.3],
+        padding: [0.5, 0.5],
         radius: 6,
       }, [
         ui.row({
@@ -1889,9 +2132,9 @@ function renderPanel() {
           onClick: () => toggleTask(task.id),
           tooltip: t('完成', 'Complete'),
         }, [ui.icon(task.done ? 'lucide:check-circle-2' : 'lucide:circle', { size: 'xs', color: task.done ? 'success' : 'muted' })]),
-        ui.column({ gap: 0.1, grow: 1, onClick: () => openEditor(task.id, task.day) }, [
+        ui.column({ gap: 0.2, grow: 1, onClick: () => openEditor(task.id, task.day) }, [
           ui.text(task.title, { variant: 'caption', truncate: true, color: task.done ? 'muted' : 'default' }),
-          ui.row({ gap: 0.35, align: 'center' }, [
+          ui.row({ gap: 0.4, align: 'center' }, [
             projectDot(projectColor(task.projectId)),
             ui.text(projectName(task.projectId), { variant: 'caption', color: 'muted' }),
             dueState(task, today).kind !== 'none'
@@ -1905,14 +2148,15 @@ function renderPanel() {
         label: t(`还有 ${list.length - PANEL_LIMIT} 项，查看全部`, `${list.length - PANEL_LIMIT} more — open board`),
         size: 'sm',
         variant: 'ghost',
-        onClick: () => void openBoard(),
+        onClick: () => background('openBoard', openBoard()),
       })
       : null,
-    ui.row({ gap: 0.4, align: 'center' }, [
+    ui.divider(),
+    ui.row({ gap: 0.5, align: 'center', padding: [0.25, 0] }, [
       ui.text(t('逾期', 'Overdue'), { variant: 'caption', color: 'muted' }),
       ui.text(String(stats.overdue), { variant: 'caption', color: stats.overdue ? 'warning' : 'muted' }),
       ui.row({ grow: 1 }),
-      ui.text(t('点击标题编辑', 'Click a title to edit'), { variant: 'caption', color: 'muted' }),
+      ui.text(t('点击标题编辑', 'Click a title to edit'), { variant: 'caption', color: 'muted', truncate: true }),
     ]),
   ]);
 }
@@ -1921,18 +2165,18 @@ function renderSidebar() {
   const today = dayKey();
   const stats = dayStats(store, today);
   const list = tasksOn(store, today, { filter: 'open' }).slice(0, SIDEBAR_LIMIT);
-  return ui.column({ gap: 0.35, padding: [0.15, 0.3] }, [
-    ui.row({ gap: 0.35, align: 'center' }, [
+  return ui.column({ gap: 0.5, padding: [0.25, 0.4] }, [
+    ui.row({ gap: 0.4, align: 'center' }, [
       ui.text(t(`今日待办 ${stats.open}`, `${stats.open} open today`), { variant: 'caption', color: 'secondary', grow: 1 }),
       stats.overdue > 0 ? ui.badge(String(stats.overdue), { color: 'warning' }) : null,
       ui.iconButton({ icon: 'lucide:plus', size: 'sm', tooltip: t('新建', 'New'), onClick: () => openEditor(null, today) }),
-      ui.iconButton({ icon: 'lucide:external-link', size: 'sm', tooltip: t('打开面板', 'Open board'), onClick: () => void openBoard() }),
+      ui.iconButton({ icon: 'lucide:external-link', size: 'sm', tooltip: t('打开面板', 'Open board'), onClick: () => background('openBoard', openBoard()) }),
     ]),
     ...list.map(task => ui.row({
       key: `side:${task.id}`,
-      gap: 0.35,
+      gap: 0.4,
       align: 'center',
-      padding: [0.15, 0.2],
+      padding: [0.35, 0.5],
       radius: 5,
     }, [
       ui.row({ padding: 0.15, radius: 999, onClick: () => toggleTask(task.id), tooltip: t('完成', 'Complete') }, [
@@ -1943,7 +2187,7 @@ function renderSidebar() {
     list.length === 0
       ? ui.text(t('今天清空了', 'All clear today'), { variant: 'caption', color: 'muted' })
       : null,
-    ui.button({ label: t('查看全部', 'Open board'), size: 'sm', variant: 'ghost', onClick: () => void openBoard() }),
+    ui.button({ label: t('查看全部', 'Open board'), size: 'sm', variant: 'ghost', onClick: () => background('openBoard', openBoard()) }),
   ]);
 }
 
@@ -2126,11 +2370,11 @@ function openEditor(taskId, day, presetProjectId) {
     return true;
   };
 
-  void ui.showDialog({
+  void showDialog({
     title: existing ? t('编辑待办', 'Edit task') : t('新建待办', 'New task'),
-    size: 'md',
-    render: ({ close, invalidate }) => ui.column({ gap: 1, height: 560, width: 'fill' }, [
-      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 1 }, [
+    size: 'lg',
+    render: ({ close, invalidate }) => ui.column({ gap: 1.25, height: 600, width: 'fill' }, [
+      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 1.25, padding: [0, 0.5] }, [
         ui.input({
           label: t('标题', 'Title'),
           placeholder: t('今天要做什么？', 'What needs doing?'),
@@ -2147,54 +2391,52 @@ function openEditor(taskId, day, presetProjectId) {
           rows: 3,
           onChange: value => { draft.notes = value; },
         }),
-        ui.row({ gap: 1, align: 'center', wrap: true }, [
-          ui.select({
-            label: t('项目', 'Project'),
-            options: projectOptions(),
-            value: draft.projectId,
-            width: 200,
-            onChange: value => { draft.projectId = value; },
-          }),
+        ui.select({
+          label: t('项目', 'Project'),
+          options: projectOptions(),
+          value: draft.projectId,
+          onChange: value => { draft.projectId = value; },
+        }),
+        ui.row({ gap: 1.25, align: 'end', wrap: false }, [
           ui.select({
             label: t('优先级', 'Priority'),
             options: PRIORITIES.map(item => ({ value: String(item.value), label: t(item.label, item.id) })),
             value: String(draft.priority),
-            width: 150,
+            grow: 1,
             onChange: value => { draft.priority = Number(value) || 0; },
           }),
           ui.select({
             label: t('重复', 'Repeat'),
             options: repeatOptions(),
             value: draft.repeat,
-            width: 150,
+            grow: 1,
             onChange: value => { draft.repeat = value; },
           }),
+        ]),
+        ui.row({ gap: 1.25, align: 'end', wrap: false }, [
           ui.numberField({
             label: t('预计分钟', 'Estimate (min)'),
             value: draft.estimate,
             min: 0,
             max: 1440,
             step: 15,
-            width: 140,
-            onChange: value => { draft.estimate = Number(value) || 0; },
-          }),
-        ]),
-        ui.row({ gap: 1, align: 'end', wrap: true }, [
-          ui.tagInput({
-            label: t('标签', 'Tags'),
-            placeholder: t('回车添加，最多 8 个', 'Enter to add, up to 8'),
-            value: draft.tags,
             grow: 1,
-            onChange: value => { draft.tags = Array.isArray(value) ? value.map(String) : []; },
+            onChange: value => { draft.estimate = Number(value) || 0; },
           }),
           ui.select({
             label: t('状态', 'State'),
             options: blockedOptions(),
             value: draft.blocked,
-            width: 160,
+            grow: 1,
             onChange: value => { draft.blocked = value; },
           }),
         ]),
+        ui.tagInput({
+          label: t('标签', 'Tags'),
+          placeholder: t('回车添加，最多 8 个', 'Enter to add, up to 8'),
+          value: draft.tags,
+          onChange: value => { draft.tags = Array.isArray(value) ? value.map(String) : []; },
+        }),
         existing && (existing.spentSeconds || existing.timerStartedAt)
           ? ui.row({ gap: 0.35, align: 'center' }, [
             ui.icon('lucide:timer', { size: 'xs', color: existing.timerStartedAt ? 'accent' : 'muted' }),
@@ -2204,22 +2446,33 @@ function openEditor(taskId, day, presetProjectId) {
             }),
           ])
           : null,
-        ui.row({ gap: 1, align: 'end', wrap: true }, [
-          labeled(t('计划日期', 'Planned for'), ui.datePicker({
-            value: draft.day,
-            onChange: value => { draft.day = value || dayKey(); },
-          })),
-          labeled(t('截止日期', 'Due'), ui.datePicker({
-            value: draft.due,
-            onChange: value => { draft.due = value; },
-          })),
-          ui.button({
-            label: t('清除截止', 'Clear due'),
-            size: 'sm',
-            variant: 'ghost',
-            disabled: !draft.due,
-            onClick: () => { draft.due = ''; draft.rev += 1; invalidate(); },
-          }),
+        ui.row({ gap: 1.25, align: 'end', wrap: false }, [
+          ui.column({ gap: 0.2, grow: 1 }, [
+            ui.text(t('计划日期', 'Planned for'), { variant: 'caption', color: 'muted' }),
+            ui.datePicker({
+              value: draft.day,
+              width: 'fill',
+              onChange: value => { draft.day = value || dayKey(); },
+            }),
+          ]),
+          ui.column({ gap: 0.2, grow: 1 }, [
+            ui.row({ gap: 0.35, align: 'center' }, [
+              ui.text(t('截止日期', 'Due'), { variant: 'caption', color: 'muted', grow: 1 }),
+              draft.due
+                ? ui.iconButton({
+                  icon: 'lucide:x',
+                  size: 'sm',
+                  tooltip: t('清除截止日期', 'Clear the due date'),
+                  onClick: () => { draft.due = ''; draft.rev += 1; invalidate(); },
+                })
+                : null,
+            ]),
+            ui.datePicker({
+              value: draft.due,
+              width: 'fill',
+              onChange: value => { draft.due = value; },
+            }),
+          ]),
         ]),
         ui.divider(),
         ui.text(t('检查项', 'Checklist'), { variant: 'caption', color: 'secondary' }),
@@ -2254,7 +2507,7 @@ function openEditor(taskId, day, presetProjectId) {
           }),
           ui.button({
             label: t('添加', 'Add'),
-            size: 'sm',
+            size: 'md',
             onClick: () => { addChecklistItem(draft, draft.checklistText); invalidate(); },
           }),
         ]),
@@ -2276,7 +2529,7 @@ function openEditor(taskId, day, presetProjectId) {
         existing
           ? ui.button({
             label: t('删除', 'Delete'),
-            size: 'sm',
+            size: 'md',
             variant: 'ghost',
             icon: 'lucide:trash-2',
             onClick: () => { close(false); removeTask(existing); },
@@ -2284,14 +2537,14 @@ function openEditor(taskId, day, presetProjectId) {
           : null,
         ui.button({
           label: t('存为模板', 'Save as template'),
-          size: 'sm',
+          size: 'md',
           variant: 'ghost',
           icon: 'lucide:layout-template',
-          onClick: () => void saveDraftAsTemplate(draft),
+          onClick: () => background('saveDraftAsTemplate', saveDraftAsTemplate(draft)),
         }),
         ui.row({ grow: 1 }),
-        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
-        ui.button({ label: t('保存', 'Save'), size: 'sm', variant: 'primary', onClick: () => save(close) }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'md', onClick: () => close(false) }),
+        ui.button({ label: t('保存', 'Save'), size: 'md', variant: 'primary', onClick: () => save(close) }),
       ]),
     ]),
   });
@@ -2306,10 +2559,10 @@ function openProjectsDialog() {
     } catch {
       // binding still works, the select just stays empty
     }
-    void ui.showDialog({
+    void showDialog({
     title: t('项目', 'Projects'),
-    size: 'md',
-    render: ({ close, invalidate }) => ui.column({ gap: 1, height: 600, width: 'fill' }, [
+    size: 'lg',
+    render: ({ close, invalidate }) => ui.column({ gap: 1.25, height: 600, width: 'fill' }, [
       ui.row({ gap: 0.5, align: 'center' }, [
         ui.input({
           placeholder: t('新项目名称', 'New project name'),
@@ -2321,17 +2574,17 @@ function openProjectsDialog() {
         }),
         ui.button({
           label: t('创建', 'Create'),
-          size: 'sm',
+          size: 'md',
           variant: 'primary',
           disabled: !draftName.trim(),
           onClick: () => createProject(draftName, invalidate, assign => { draftName = assign; rev += 1; }),
         }),
       ]),
       ui.divider(),
-      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.4 }, store.projects.map(project => ui.column({
+      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.75 }, store.projects.map(project => ui.column({
         key: `proj:${project.id}`,
-        gap: 0.35,
-        padding: [0.55, 0.6],
+        gap: 0.5,
+        padding: [0.75, 0.75],
         radius: 8,
         background: project.id === store.settings.defaultProjectId ? 'surfaceMuted' : undefined,
       }, [
@@ -2349,7 +2602,7 @@ function openProjectsDialog() {
             icon: 'lucide:pencil',
             size: 'sm',
             tooltip: t('重命名', 'Rename'),
-            onClick: () => void renameProjectDialog(project, invalidate),
+            onClick: () => background('renameProjectDialog', renameProjectDialog(project, invalidate)),
           }),
           project.system
             ? null
@@ -2357,7 +2610,7 @@ function openProjectsDialog() {
               icon: 'lucide:trash-2',
               size: 'sm',
               tooltip: t('删除项目（任务移到默认项目）', 'Delete (tasks move to the default project)'),
-              onClick: () => void removeProject(project, invalidate),
+              onClick: () => background('removeProject', removeProject(project, invalidate)),
             }),
         ]),
         ui.row({ gap: 0.35, align: 'center' }, [
@@ -2388,12 +2641,12 @@ function openProjectsDialog() {
               },
             }),
         ]),
-        ui.row({ gap: 0.5, align: 'end', wrap: true }, [
+        ui.row({ gap: 0.75, align: 'end', wrap: false }, [
           ui.select({
             label: t('绑定代码项目', 'Code project'),
             options: [{ value: '', label: t('不绑定', 'Not bound') }, ...projectTargetOptions()],
             value: project.bindingProjectId || '',
-            width: 250,
+            grow: 1,
             onChange: value => {
               const target = projectRecord(value);
               setProjectBinding(store, project.id, {
@@ -2410,7 +2663,7 @@ function openProjectsDialog() {
               label: t('工作区', 'Workspace'),
               options: workspaceOptions(project.bindingProjectId),
               value: project.bindingWorkspacePath || '',
-              width: 180,
+              grow: 1,
               onChange: value => {
                 setProjectBinding(store, project.id, {
                   projectId: project.bindingProjectId,
@@ -2424,9 +2677,9 @@ function openProjectsDialog() {
           project.bindingProjectId
             ? ui.button({
               label: t('切换过去', 'Switch to it'),
-              size: 'sm',
+              size: 'md',
               icon: 'lucide:external-link',
-              onClick: () => void switchToBoundProject(project.id),
+              onClick: () => background('switchToBoundProject', switchToBoundProject(project.id)),
             })
             : null,
         ]),
@@ -2437,7 +2690,7 @@ function openProjectsDialog() {
           color: 'muted',
           grow: 1,
         }),
-        ui.button({ label: t('完成', 'Done'), size: 'sm', variant: 'primary', onClick: () => close(true) }),
+        ui.button({ label: t('完成', 'Done'), size: 'md', variant: 'primary', onClick: () => close(true) }),
       ]),
     ]),
   });
@@ -2502,174 +2755,203 @@ async function removeProject(project, invalidate) {
 }
 
 function openSettingsDialog() {
+  const settings = store.settings;
   const draft = {
-    showCompleted: store.settings.showCompleted !== false,
-    rollover: store.settings.rollover,
+    showCompleted: settings.showCompleted !== false,
+    rollover: settings.rollover,
     defaultProjectId: defaultProjectId(),
-    autopilot: store.settings.autopilot.mode,
-    autopilotLimit: store.settings.autopilot.limit,
-    autopilotStrategy: store.settings.autopilot.strategy,
+    autopilot: settings.autopilot.mode,
+    limit: settings.autopilot.limit,
+    maxPerAgent: settings.autopilot.maxPerAgent ?? 2,
+    maxPerProject: settings.autopilot.maxPerProject ?? 2,
+    strategy: settings.autopilot.strategy,
+    capacityMinutes: settings.capacityMinutes,
+    capacityGuard: settings.capacityGuard !== false,
+    defaultExecution: defaultExecution(),
+    reminderEnabled: settings.reminders?.enabled !== false,
+    reminderTime: settings.reminders?.time ?? '09:00',
+    coordinatorBot,
   };
-  void ui.showDialog({
+  const clamp = (value, low, high, fallback) => {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.max(low, Math.min(high, Math.round(number)));
+  };
+  // One section = one caption + its fields; every field row shares the same gap and
+  // lets the fields grow, so nothing is a hand-tuned 120/130/150 px apart.
+  const section = (title, children) => ui.column({ gap: 0.75 }, [
+    ui.text(title, { variant: 'caption', color: 'secondary' }),
+    ...children,
+  ]);
+  const fields = (...children) => ui.row({ gap: 0.75, align: 'end', wrap: false }, children);
+  const save = () => {
+    store.settings.showCompleted = draft.showCompleted;
+    store.settings.rollover = ROLLOVER_MODES.includes(draft.rollover) ? draft.rollover : 'ask';
+    store.settings.autopilot.mode = draft.autopilot === 'auto' ? 'auto' : 'off';
+    store.settings.autopilot.limit = clamp(draft.limit, 1, 10, 2);
+    store.settings.autopilot.maxPerAgent = clamp(draft.maxPerAgent, 1, 10, 2);
+    store.settings.autopilot.maxPerProject = clamp(draft.maxPerProject, 1, 10, 2);
+    store.settings.autopilot.strategy = ASSIGN_STRATEGIES.includes(draft.strategy) && draft.strategy !== 'manual'
+      ? draft.strategy
+      : 'random';
+    store.settings.capacityMinutes = clamp(draft.capacityMinutes, 0, 1440, 240);
+    store.settings.capacityGuard = draft.capacityGuard !== false;
+    store.settings.reminders.enabled = draft.reminderEnabled !== false;
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(draft.reminderTime ?? ''))) {
+      store.settings.reminders.time = draft.reminderTime;
+    }
+    coordinatorBot = draft.coordinatorBot;
+    setDefaultProject(store, draft.defaultProjectId);
+    uiState.composer.projectId = draft.defaultProjectId;
+    setConfig(KEY.showCompleted, store.settings.showCompleted);
+    setConfig(KEY.rollover, store.settings.rollover);
+    setConfig(KEY.autopilot, store.settings.autopilot.mode);
+    setConfig(KEY.autopilotLimit, store.settings.autopilot.limit);
+    setConfig(KEY.autopilotStrategy, store.settings.autopilot.strategy);
+    setConfig(KEY.coordinatorBot, coordinatorBot);
+    setConfig(KEY.defaultExecution, draft.defaultExecution);
+    setConfig(KEY.capacityGuard, store.settings.capacityGuard);
+    startAutopilotTimer();
+    background('checkDailyReminder', checkDailyReminder());
+    commit({ toast: t('设置已保存', 'Settings saved'), kind: 'success' });
+  };
+
+  void showDialog({
     title: t('待办设置', 'Todo settings'),
-    size: 'sm',
-    render: ({ close, invalidate }) => ui.column({ gap: 1, width: 'fill' }, [
-      ui.switch({
-        label: t('显示已完成分组', 'Show completed section'),
-        value: draft.showCompleted,
-        onChange: value => { draft.showCompleted = value === true; },
-      }),
-      ui.select({
-        label: t('打开时如何处理昨天的未完成', 'Unfinished tasks from earlier days'),
-        options: [
-          { value: 'ask', label: t('问我：显示顺延提示', 'Ask: show a carry-over banner') },
-          { value: 'auto', label: t('自动顺延到今天', 'Carry to today automatically') },
-          { value: 'off', label: t('不处理', 'Leave them where they are') },
-        ],
-        value: draft.rollover,
-        onChange: value => { draft.rollover = value; },
-      }),
-      ui.select({
-        label: t('默认项目', 'Default project'),
-        options: projectOptions(),
-        value: draft.defaultProjectId,
-        onChange: value => { draft.defaultProjectId = value; },
-      }),
-      ui.divider(),
-      ui.text(t('自动执行（Bot / 执行池）', 'Automation (bots & pool)'), { variant: 'caption', color: 'secondary' }),
-      ui.select({
-        label: t('自动执行今天的待办', 'Run today’s tasks automatically'),
-        options: [
-          { value: 'off', label: t('关闭', 'Off') },
-          { value: 'auto', label: t('开启：每次打开/每 15 分钟', 'On: on open and every 15 min') },
-        ],
-        value: draft.autopilotMode,
-        onChange: value => { draft.autopilotMode = value; },
-      }),
-      ui.row({ gap: 0.75, align: 'end', wrap: true }, [
-        ui.select({
-          label: t('并发上限', 'Concurrency'),
-          options: [1, 2, 3, 4, 5].map(count => ({ value: String(count), label: String(count) })),
-          value: draft.autopilotLimit,
-          width: 120,
-          onChange: value => { draft.autopilotLimit = value; },
-        }),
-        ui.numberField({
-          label: t('每 Agent 并发', 'Per agent'),
-          value: Number(draft.maxPerAgent) || 1,
-          min: 1,
-          max: 10,
-          step: 1,
-          width: 120,
-          onChange: value => { draft.maxPerAgent = String(Number(value) || 1); },
-        }),
-        ui.numberField({
-          label: t('每项目并发', 'Per project'),
-          value: Number(draft.maxPerProject) || 1,
-          min: 1,
-          max: 10,
-          step: 1,
-          width: 120,
-          onChange: value => { draft.maxPerProject = String(Number(value) || 1); },
-        }),
-        ui.select({
-          label: t('分配策略', 'Strategy'),
-          options: [
-            { value: 'random', label: t('随机', 'Random') },
-            { value: 'leastBusy', label: t('最闲', 'Least busy') },
-            { value: 'roundRobin', label: t('轮流', 'Round robin') },
-          ],
-          value: draft.autopilotStrategy,
-          width: 150,
-          onChange: value => { draft.autopilotStrategy = value; },
-        }),
-        ui.numberField({
-          label: t('每日容量（分钟）', 'Daily capacity (minutes)'),
-          value: Number(draft.capacityMinutes) || 0,
-          min: 0,
-          max: 1440,
-          step: 30,
-          width: 150,
-          onChange: value => { draft.capacityMinutes = String(Number(value) || 0); },
-        }),
+    size: 'lg',
+    render: ({ close, invalidate }) => ui.column({ gap: 1.25, width: 'fill' }, [
+      section(t('每天', 'Every day'), [
         ui.switch({
-          label: t('自动执行遵守容量', 'Autopilot respects capacity'),
-          value: draft.capacityGuard,
-          onChange: value => { draft.capacityGuard = value === true; },
+          label: t('显示已完成分组', 'Show completed section'),
+          value: draft.showCompleted,
+          onChange: value => { draft.showCompleted = value === true; },
         }),
+        fields(
+          ui.select({
+            label: t('打开时如何处理昨天的未完成', 'Unfinished tasks from earlier days'),
+            options: [
+              { value: 'ask', label: t('问我：显示顺延提示', 'Ask: show a carry-over banner') },
+              { value: 'auto', label: t('自动顺延到今天', 'Carry to today automatically') },
+              { value: 'off', label: t('不处理', 'Leave them where they are') },
+            ],
+            value: draft.rollover,
+            grow: 1,
+            onChange: value => { draft.rollover = value; },
+          }),
+          ui.select({
+            label: t('默认项目', 'Default project'),
+            options: projectOptions(),
+            value: draft.defaultProjectId,
+            grow: 1,
+            onChange: value => { draft.defaultProjectId = value; },
+          }),
+        ),
+      ]),
+      ui.divider(),
+      section(t('自动执行与执行池', 'Automation & pool'), [
         ui.select({
-          label: t('新任务默认', 'New tasks default to'),
+          label: t('自动执行今天的待办', 'Run today’s tasks automatically'),
           options: [
-            { value: 'auto', label: t('允许自动执行', 'Autopilot allowed') },
-            { value: 'manual', label: t('仅手动', 'Manual only') },
+            { value: 'off', label: t('关闭', 'Off') },
+            { value: 'auto', label: t('开启：打开时与每 15 分钟补位', 'On: on open and every 15 min') },
           ],
-          value: draft.defaultExecution,
-          width: 150,
-          onChange: value => { draft.defaultExecution = value; },
+          value: draft.autopilot,
+          onChange: value => { draft.autopilot = value; },
         }),
+        fields(
+          ui.numberField({
+            label: t('并发上限', 'Concurrency'),
+            value: draft.limit,
+            min: 1,
+            max: 10,
+            step: 1,
+            grow: 1,
+            onChange: value => { draft.limit = Number(value) || 1; },
+          }),
+          ui.numberField({
+            label: t('每 Agent', 'Per agent'),
+            value: draft.maxPerAgent,
+            min: 1,
+            max: 10,
+            step: 1,
+            grow: 1,
+            onChange: value => { draft.maxPerAgent = Number(value) || 1; },
+          }),
+        ),
+        fields(
+          ui.numberField({
+            label: t('每项目', 'Per project'),
+            value: draft.maxPerProject,
+            min: 1,
+            max: 10,
+            step: 1,
+            grow: 1,
+            onChange: value => { draft.maxPerProject = Number(value) || 1; },
+          }),
+          ui.numberField({
+            label: t('每日容量（分钟，0 = 不限）', 'Daily capacity (minutes, 0 = off)'),
+            value: draft.capacityMinutes,
+            min: 0,
+            max: 1440,
+            step: 30,
+            grow: 1,
+            onChange: value => { draft.capacityMinutes = Number(value) || 0; },
+          }),
+        ),
+        fields(
+          ui.select({
+            label: t('分配策略', 'Strategy'),
+            options: [
+              { value: 'random', label: t('随机', 'Random') },
+              { value: 'leastBusy', label: t('最闲', 'Least busy') },
+              { value: 'roundRobin', label: t('轮流', 'Round robin') },
+            ],
+            value: draft.strategy,
+            grow: 1,
+            onChange: value => { draft.strategy = value; },
+          }),
+          ui.select({
+            label: t('新任务默认', 'New tasks default to'),
+            options: [
+              { value: 'auto', label: t('允许自动执行', 'Autopilot allowed') },
+              { value: 'manual', label: t('仅手动', 'Manual only') },
+            ],
+            value: draft.defaultExecution,
+            grow: 1,
+            onChange: value => { draft.defaultExecution = value; },
+          }),
+        ),
         ui.select({
           label: t('协调 Bot', 'Coordinator bot'),
           options: [{ value: '', label: t('不指定', 'None') }, ...botCache.list.map(bot => ({ value: bot.id, label: bot.name }))],
           value: draft.coordinatorBot,
-          width: 170,
           onChange: value => { draft.coordinatorBot = value; },
         }),
-        ui.button({
-          label: t('执行池…', 'Pool…'),
-          size: 'sm',
-          variant: 'ghost',
-          icon: 'lucide:layers',
-          onClick: () => openPoolDialog(),
+        ui.switch({
+          label: t('自动执行遵守每日容量', 'Autopilot respects the daily capacity'),
+          description: t('预计工时会超出剩余容量的任务不会被自动启动。', 'Tasks that would overflow the remaining estimate are not started automatically.'),
+          value: draft.capacityGuard,
+          onChange: value => { draft.capacityGuard = value === true; },
         }),
+        ui.row({ gap: 0.75, align: 'center' }, [
+          ui.text(
+            t('执行目标、权重与工作区在执行池里配置。', 'Targets, weights and worktrees are configured in the pool.'),
+            { variant: 'caption', color: 'muted', grow: 1, truncate: true },
+          ),
+          ui.button({
+            label: t('打开执行池', 'Open pool'),
+            size: 'md',
+            variant: 'ghost',
+            icon: 'lucide:layers',
+            onClick: () => { close(false); background('openPoolDialog', openPoolDialog()); },
+          }),
+        ]),
       ]),
       ui.divider(),
-      ui.row({ gap: 0.5, align: 'center' }, [
-        ui.icon('lucide:shuffle', { size: 'sm', color: 'accent' }),
-        ui.text(t('随机分配 / 自动执行', 'Random assignment / autopilot'), { variant: 'caption', color: 'secondary', grow: 1 }),
-        ui.button({
-          label: t('执行池…', 'Pool…'),
-          size: 'sm',
-          variant: 'ghost',
-          icon: 'lucide:layers',
-          onClick: () => { close(false); void openPoolDialog(); },
-        }),
-      ]),
-      ui.row({ gap: 0.75, align: 'end', wrap: true }, [
-        ui.select({
-          label: t('自动执行今天的待办', 'Autopilot for today'),
-          options: [
-            { value: 'off', label: t('关闭', 'Off') },
-            { value: 'auto', label: t('开启（每 15 分钟补位）', 'On (top up every 15 min)') },
-          ],
-          value: draft.autopilot,
-          width: 210,
-          onChange: value => { draft.autopilot = value; },
-        }),
-        ui.select({
-          label: t('并发上限', 'Concurrency'),
-          options: [1, 2, 3, 4, 5].map(limit => ({ value: String(limit), label: String(limit) })),
-          value: String(draft.autopilotLimit),
-          width: 100,
-          onChange: value => { draft.autopilotLimit = Number(value) || 1; },
-        }),
-        ui.select({
-          label: t('默认策略', 'Strategy'),
-          options: [
-            { value: 'random', label: t('随机', 'Random') },
-            { value: 'leastBusy', label: t('最闲', 'Least busy') },
-            { value: 'roundRobin', label: t('轮流', 'Round robin') },
-          ],
-          value: draft.autopilotStrategy,
-          width: 120,
-          onChange: value => { draft.autopilotStrategy = value; },
-        }),
-      ]),
-      ui.divider(),
-      ui.divider(),
-      ui.text(t('每日提醒', 'Daily reminder'), { variant: 'caption', color: 'secondary' }),
-      ui.row({ gap: 0.75, align: 'end', wrap: true }, [
+      section(t('每日提醒', 'Daily reminder'), [
         ui.switch({
           label: t('到点提醒今日概览', 'Remind me of today'),
+          description: t('一天只提醒一次；关掉后不再弹系统通知。', 'One notification a day; off means no system toast.'),
           value: draft.reminderEnabled,
           onChange: value => { draft.reminderEnabled = value === true; },
         }),
@@ -2677,69 +2959,28 @@ function openSettingsDialog() {
           label: t('时间（HH:MM）', 'Time (HH:MM)'),
           placeholder: '09:00',
           value: draft.reminderTime,
-          width: 120,
+          width: 140,
           onChange: value => { draft.reminderTime = value; },
         }),
       ]),
-      ui.row({ gap: 0.5, align: 'center', wrap: true }, [
-        ui.text(t(`共 ${store.tasks.length} 项，其中 ${store.tasks.filter(task => task.done).length} 项已完成`, `${store.tasks.length} tasks, ${store.tasks.filter(task => task.done).length} done`), {
-          variant: 'caption',
-          color: 'muted',
-          grow: 1,
-        }),
+      ui.divider(),
+      ui.row({ gap: 0.75, align: 'center' }, [
+        ui.text(
+          t(`共 ${store.tasks.length} 项，其中 ${store.tasks.filter(task => task.done).length} 项已完成`, `${store.tasks.length} tasks, ${store.tasks.filter(task => task.done).length} done`),
+          { variant: 'caption', color: 'muted', grow: 1, truncate: true },
+        ),
         ui.button({
           label: t('清空已完成', 'Clear completed'),
-          size: 'sm',
+          size: 'md',
           variant: 'ghost',
           icon: 'lucide:eraser',
-          onClick: () => void clearCompleted(invalidate),
+          onClick: () => background('clearCompleted', clearCompleted(invalidate)),
         }),
       ]),
       ui.row({ gap: 0.5, align: 'center' }, [
         ui.row({ grow: 1 }),
-        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
-        ui.button({
-          label: t('保存', 'Save'),
-          size: 'sm',
-          variant: 'primary',
-          onClick: () => {
-            store.settings.showCompleted = draft.showCompleted;
-            store.settings.rollover = draft.rollover;
-            store.settings.autopilot.mode = draft.autopilotMode;
-            store.settings.autopilot.limit = Number(draft.autopilotLimit) || 2;
-            store.settings.autopilot.strategy = draft.autopilotStrategy;
-            store.settings.autopilot.maxPerAgent = Number(draft.maxPerAgent) || 1;
-            store.settings.autopilot.maxPerProject = Number(draft.maxPerProject) || 1;
-            store.settings.capacityMinutes = Number(draft.capacityMinutes) || 0;
-            store.settings.capacityGuard = draft.capacityGuard !== false;
-            store.settings.reminders.enabled = draft.reminderEnabled !== false;
-            store.settings.reminders.time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(draft.reminderTime ?? ''))
-              ? draft.reminderTime
-              : store.settings.reminders.time;
-            void config.set(KEY.capacityGuard, draft.capacityGuard !== false);
-            void checkDailyReminder();
-            coordinatorBot = draft.coordinatorBot;
-            setDefaultProject(store, draft.defaultProjectId);
-            uiState.composer.projectId = draft.defaultProjectId;
-            store.settings.autopilot.mode = draft.autopilot;
-            store.settings.autopilot.limit = draft.autopilotLimit;
-            store.settings.autopilot.strategy = draft.autopilotStrategy;
-            void config.set(KEY.showCompleted, draft.showCompleted);
-            void config.set(KEY.rollover, draft.rollover);
-            void config.set(KEY.autopilot, draft.autopilotMode);
-            void config.set(KEY.autopilotLimit, Number(draft.autopilotLimit) || 2);
-            void config.set(KEY.autopilotStrategy, draft.autopilotStrategy);
-            void config.set(KEY.coordinatorBot, draft.coordinatorBot);
-            void config.set(KEY.defaultExecution, draft.defaultExecution);
-            startAutopilotTimer();
-            void config.set(KEY.autopilot, draft.autopilot);
-            void config.set(KEY.autopilotLimit, draft.autopilotLimit);
-            void config.set(KEY.autopilotStrategy, draft.autopilotStrategy);
-            startAutopilotTimer();
-            commit({ toast: t('设置已保存', 'Settings saved'), kind: 'success' });
-            close(true);
-          },
-        }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'md', onClick: () => close(false) }),
+        ui.button({ label: t('保存', 'Save'), size: 'md', variant: 'primary', onClick: () => { save(); close(true); } }),
       ]),
     ]),
   });
@@ -2798,10 +3039,25 @@ function toolError(message) {
   return { content: [{ type: 'text', text: message }], isError: true };
 }
 
+/** mcp.registerTool with a catch: a tool answers with isError instead of taking the runtime down. */
+function safeTool(id, spec) {
+  return mcp.registerTool(id, {
+    ...spec,
+    async execute(args = {}) {
+      try {
+        return await spec.execute(args);
+      } catch (error) {
+        reportError(`MCP ${id.split('.').pop()}`, error);
+        return toolError(String(error?.message ?? error));
+      }
+    },
+  });
+}
+
 function registerTools() {
   const disposables = [];
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.list`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.list`, {
     async execute(args = {}) {
       const day = isValidDay(args.day) ? args.day : dayKey();
       const project = args.project ? resolveProject(args.project) : null;
@@ -2817,7 +3073,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.add`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.add`, {
     async execute(args = {}) {
       const title = String(args.title ?? '').trim();
       if (!title) return toolError('`title` is required.');
@@ -2846,7 +3102,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.update`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.update`, {
     async execute(args = {}) {
       const task = taskById(store, String(args.id ?? ''));
       if (!task) return toolError(`No task with id "${args.id}".`);
@@ -2881,7 +3137,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.complete`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.complete`, {
     async execute(args = {}) {
       const ids = Array.isArray(args.ids) ? args.ids.map(String) : args.id ? [String(args.id)] : [];
       if (!ids.length) return toolError('Pass `id` or `ids`.');
@@ -2898,7 +3154,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.dispatch`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.dispatch`, {
     async execute(args = {}) {
       const ids = Array.isArray(args.ids) ? args.ids.map(String) : args.id ? [String(args.id)] : [];
       if (!ids.length) return toolError('Pass `id` or `ids`.');
@@ -2937,7 +3193,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.report`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.report`, {
     async execute(args = {}) {
       const task = taskById(store, String(args.id ?? ''));
       if (!task) return toolError(`No task with id "${args.id}".`);
@@ -2956,7 +3212,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.digest`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.digest`, {
     async execute(args = {}) {
       const day = isValidDay(args.day) ? args.day : dayKey();
       const digest = dailyDigest(store, day);
@@ -2976,7 +3232,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.autopilot`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.autopilot`, {
     async execute(args = {}) {
       const result = await runAutopilot({
         limit: args.count,
@@ -2992,7 +3248,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.claim`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.claim`, {
     async execute(args = {}) {
       const count = Math.max(1, Math.min(10, Number(args.count) || 1));
       const needle = String(args.bot ?? '').trim().toLowerCase();
@@ -3054,7 +3310,7 @@ function registerTools() {
     },
   }));
 
-  disposables.push(mcp.registerTool(`${PLUGIN_ID}.tools.projects`, {
+  disposables.push(safeTool(`${PLUGIN_ID}.tools.projects`, {
     async execute() {
       return toolText({
         defaultProject: projectName(defaultProjectId()),
@@ -3282,6 +3538,11 @@ async function runTask(taskId, options = {}) {
   }
 
   const project = projectRecord(config.projectId);
+  // The host only accepts a custom working directory for projects on this machine; a cloud/SSH project keeps
+  // its own directory on that host. Sending project.path there makes agents.launch reject with
+  // `Custom "workingDirectory" is only allowed for local projects.` and the run dies before it starts.
+  const localProject = (project?.locationKind ?? 'local') === 'local';
+  const workingDirectory = localProject ? (config.workspacePath || project?.path || undefined) : undefined;
   // Build the brief before startRun() consumes the rejection feedback into history.
   const brief = buildBrief(task);
   startRun(store, task.id, {
@@ -3300,7 +3561,7 @@ async function runTask(taskId, options = {}) {
 
   try {
     const itemId = await agents.launch(config.agentId, {
-      workingDirectory: config.workspacePath || project?.path || undefined,
+      workingDirectory,
       model: config.model || undefined,
       prompt: brief,
     });
@@ -3402,9 +3663,9 @@ function openReportDialog(taskId) {
     dispatch.totalTokens ? `${dispatch.totalTokens} tokens` : '',
     dispatch.attempts ? t(`第 ${dispatch.attempts} 次`, `attempt ${dispatch.attempts}`) : '',
   ].filter(Boolean).join(' · ');
-  void ui.showDialog({
+  void showDialog({
     title: t(`执行报告 · ${task.title}`, `Run report · ${task.title}`),
-    size: 'md',
+    size: 'lg',
     render: ({ close }) => ui.column({ gap: 0.9, height: 520, width: 'fill' }, [
       ui.text(meta, { variant: 'caption', color: 'secondary', truncate: true }),
       dispatch.feedback ? ui.alert({ kind: 'warning', title: t('上一轮打回原因', 'Last rejection'), description: dispatch.feedback }) : null,
@@ -3427,7 +3688,7 @@ function openReportDialog(taskId) {
           : null,
         ui.row({ grow: 1 }),
         dispatch.state === 'review'
-          ? ui.button({ label: t('打回', 'Send back'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => { close(false); void openRejectDialog(task.id); } })
+          ? ui.button({ label: t('打回', 'Send back'), size: 'sm', icon: 'lucide:rotate-ccw', onClick: () => { close(false); background('openRejectDialog', openRejectDialog(task.id)); } })
           : null,
         dispatch.state === 'review'
           ? ui.button({ label: t('通过', 'Accept'), size: 'sm', variant: 'primary', onClick: () => { acceptTask(task.id); close(true); } })
@@ -3464,9 +3725,9 @@ async function openDispatchDialog(taskId, options = {}) {
     rev: 0,
   };
 
-  void ui.showDialog({
+  void showDialog({
     title: t('派发执行', 'Run with an agent'),
-    size: 'md',
+    size: 'lg',
     render: ({ close }) => ui.column({ gap: 1, height: 430, width: 'fill' }, [
       ui.text(task.title, { variant: 'heading', truncate: true }),
       ui.text(
@@ -3508,10 +3769,10 @@ async function openDispatchDialog(taskId, options = {}) {
       ])),
       ui.row({ gap: 0.5, align: 'center' }, [
         ui.text(t('执行记录会保留在任务上', 'Run history stays on the task'), { variant: 'caption', color: 'muted', grow: 1 }),
-        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'md', onClick: () => close(false) }),
         ui.button({
           label: options.configureOnly ? t('保存', 'Save') : t('保存并执行', 'Save and run'),
-          size: 'sm',
+          size: 'md',
           variant: 'primary',
           icon: 'lucide:play',
           onClick: () => {
@@ -3526,11 +3787,11 @@ async function openDispatchDialog(taskId, options = {}) {
             });
             dispatchDefaults.agentId = draft.agentId;
             dispatchDefaults.projectId = draft.projectId;
-            void config.set(KEY.dispatchAgent, draft.agentId);
-            void config.set(KEY.dispatchProject, draft.projectId);
+            setConfig(KEY.dispatchAgent, draft.agentId);
+            setConfig(KEY.dispatchProject, draft.projectId);
             commit();
             close(true);
-            if (!options.configureOnly) void runTask(task.id, { trigger: 'manual' });
+            if (!options.configureOnly) background('runTask', runTask(task.id, { trigger: 'manual' }));
           },
         }),
       ]),
@@ -3638,9 +3899,9 @@ function openDataDialog() {
     }
   };
 
-  void ui.showDialog({
+  void showDialog({
     title: t('导入 / 导出', 'Import / export'),
-    size: 'md',
+    size: 'lg',
     render: ({ close, invalidate }) => ui.column({ gap: 1, height: 500, width: 'fill' }, [
       ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 1.2 }, [
         ui.column({ gap: 0.6 }, [
@@ -3651,12 +3912,12 @@ function openDataDialog() {
           ui.text(t('列：ID、标题、项目、计划日期、截止日期、优先级、状态、焦点、备注、创建时间、顺延、执行状态、报告。',
             'Columns: id, title, project, planned day, due, priority, status, focus, notes, created, carried, run state, report.'),
             { variant: 'caption', color: 'muted' }),
-          ui.row({ gap: 0.75, align: 'center', wrap: true }, [
+          ui.row({ gap: 0.75, align: 'center', wrap: false }, [
             ui.select({
               label: t('格式', 'Format'),
               options: FORMATS.map(item => ({ value: item.id, label: item.label })),
               value: draft.format,
-              width: 130,
+              grow: 1,
               onChange: value => { draft.format = value; },
             }),
             ui.select({
@@ -3667,15 +3928,15 @@ function openDataDialog() {
                 { value: 'all', label: t('全部', 'Everything') },
               ],
               value: draft.scope,
-              width: 130,
+              grow: 1,
               onChange: value => { draft.scope = value; },
             }),
             ui.button({
               label: t('导出到文件…', 'Export to file…'),
-              size: 'sm',
+              size: 'md',
               variant: 'primary',
               icon: 'lucide:download',
-              onClick: () => exportToFile(draft, invalidate),
+              onClick: () => background('export', exportToFile(draft, invalidate)),
             }),
           ]),
         ]),
@@ -3691,10 +3952,10 @@ function openDataDialog() {
           ui.row({ gap: 0.75, align: 'center', wrap: true }, [
             ui.button({
               label: t('选择文件…', 'Pick a file…'),
-              size: 'sm',
+              size: 'md',
               icon: 'lucide:upload',
               loading: draft.busy,
-              onClick: () => loadPreview(invalidate),
+              onClick: () => background('import preview', loadPreview(invalidate)),
             }),
             ui.switch({
               label: t('自动创建不存在的项目', 'Create missing projects'),
@@ -3737,7 +3998,7 @@ function openDataDialog() {
       ])),
       ui.row({ gap: 0.5, align: 'center' }, [
         ui.text(t(`当前共 ${store.tasks.length} 项`, `${store.tasks.length} task(s)`), { variant: 'caption', color: 'muted', grow: 1 }),
-        ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(undefined) }),
+        ui.button({ label: t('关闭', 'Close'), size: 'md', onClick: () => close(undefined) }),
       ]),
     ]),
   });
@@ -3786,6 +4047,9 @@ function targetCaption(target) {
 function workspaceOptions(projectId) {
   const project = projectRecord(projectId);
   const options = [{ value: '', label: t('项目根目录', 'Project root') }];
+  // Cloud/SSH projects run in the directory the host picks on the other machine; offering local-style
+  // worktree paths here would only be rejected by agents.launch.
+  if ((project?.locationKind ?? 'local') !== 'local') return options;
   for (const path of project?.workspaces ?? []) {
     options.push({ value: path, label: baseName(path) });
   }
@@ -3823,7 +4087,7 @@ function scheduleAutopilotTopUp(delay = 4000) {
   if (autopilotTopUp) clearTimeout(autopilotTopUp);
   autopilotTopUp = setTimeout(() => {
     autopilotTopUp = null;
-    void runAutopilot({ source: 'auto', silent: true });
+    background('runAutopilot', runAutopilot({ source: 'auto', silent: true }));
   }, delay);
   autopilotTopUp?.unref?.();
 }
@@ -3838,10 +4102,10 @@ function startAutopilotTimer() {
   if (store.settings.autopilot?.mode !== 'auto') return;
   autopilotStart = setTimeout(() => {
     autopilotStart = null;
-    void runAutopilot({ source: 'auto' });
+    background('runAutopilot', runAutopilot({ source: 'auto' }));
   }, 5000);
   autopilotStart?.unref?.();
-  autopilotTimer = setInterval(() => { void runAutopilot({ source: 'auto' }); }, 15 * 60 * 1000);
+  autopilotTimer = setInterval(() => { background('runAutopilot', runAutopilot({ source: 'auto' })); }, 15 * 60 * 1000);
   autopilotTimer?.unref?.();
 }
 
@@ -4001,9 +4265,9 @@ function openPoolDialog() {
       botId: botCache.list[0]?.id ?? '',
     };
 
-    void ui.showDialog({
+    void showDialog({
       title: t('执行池', 'Dispatch pool'),
-      size: 'md',
+      size: 'lg',
       render: ({ close, invalidate }) => {
         const pool = poolTargets(store, { includeDisabled: true });
         const loads = new Map(poolLoad(store).map(item => [item.id, item.running]));
@@ -4034,31 +4298,33 @@ function openPoolDialog() {
             : [ui.text(t('还没有目标：先“从项目生成”，或在下面添加。', 'Empty: seed from projects or add one below.'), { variant: 'caption', color: 'muted' })])),
           ui.divider(),
           ui.text(t('添加项目目标', 'Add a project target'), { variant: 'caption', color: 'secondary' }),
-          ui.row({ gap: 0.5, align: 'end', wrap: true }, [
+          ui.row({ gap: 0.75, align: 'end', wrap: false }, [
             ui.select({
               label: t('项目', 'Project'),
               options: projectTargetOptions(),
               value: draft.projectId,
-              width: 190,
+              grow: 1,
               onChange: value => { draft.projectId = value; draft.workspacePath = ''; invalidate(); },
             }),
             ui.select({
               label: t('工作区', 'Workspace'),
               options: workspaceOptions(draft.projectId),
               value: draft.workspacePath,
-              width: 170,
+              grow: 1,
               onChange: value => { draft.workspacePath = value; },
             }),
+          ]),
+          ui.row({ gap: 0.75, align: 'end', wrap: false }, [
             ui.select({
               label: t('Agent', 'Agent'),
               options: agentOptions(),
               value: draft.agentId,
-              width: 140,
+              grow: 1,
               onChange: value => { draft.agentId = value; },
             }),
             ui.button({
               label: t('添加', 'Add'),
-              size: 'sm',
+              size: 'md',
               variant: 'primary',
               disabled: !draft.projectId || !draft.agentId,
               onClick: () => {
@@ -4079,19 +4345,19 @@ function openPoolDialog() {
               },
             }),
           ]),
-          ui.row({ gap: 0.5, align: 'end', wrap: true }, [
+          ui.row({ gap: 0.75, align: 'end', wrap: false }, [
             ui.select({
               label: t('Bot 目标（等 Bot 领取）', 'Bot target (claims later)'),
               options: botCache.list.length
                 ? botCache.list.map(bot => ({ value: bot.id, label: `${bot.name}${bot.paused ? t('（暂停）', ' (paused)') : ''}` }))
                 : [{ value: '', label: t('没有可用的 Bot', 'No bots') }],
               value: draft.botId,
-              width: 220,
+              grow: 1,
               onChange: value => { draft.botId = value; },
             }),
             ui.button({
               label: t('添加 Bot', 'Add bot'),
-              size: 'sm',
+              size: 'md',
               icon: 'lucide:bot',
               disabled: !draft.botId,
               onClick: () => {
@@ -4103,7 +4369,7 @@ function openPoolDialog() {
               },
             }),
             ui.row({ grow: 1 }),
-            ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(true) }),
+            ui.button({ label: t('关闭', 'Close'), size: 'md', onClick: () => close(true) }),
           ]),
         ]);
       },
@@ -4155,9 +4421,9 @@ async function openAutoAssignDialog(taskIds) {
     draft.plan = planAssignments(store, tasks, { strategy: draft.strategy, dryRun: true });
   };
 
-  void ui.showDialog({
+  void showDialog({
     title: t('随机分配', 'Random assignment'),
-    size: 'md',
+    size: 'lg',
     render: ({ close, invalidate }) => ui.column({ gap: 0.9, height: 500, width: 'fill' }, [
       ui.row({ gap: 0.5, align: 'center' }, [
         ui.icon('lucide:shuffle', { size: 'sm', color: 'accent' }),
@@ -4175,16 +4441,16 @@ async function openAutoAssignDialog(taskIds) {
         width: 150,
         onChange: value => { draft.strategy = value; replan(); invalidate(); },
       }),
-      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.15 }, [
+      ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.4 }, [
         ...draft.plan.pairs.map(pair => {
           const task = taskById(store, pair.taskId);
-          return ui.row({ key: `assign:${pair.taskId}`, gap: 0.5, align: 'center', padding: [0.3, 0.4], radius: 5, background: 'surfaceMuted' }, [
+          return ui.row({ key: `assign:${pair.taskId}`, gap: 0.5, align: 'center', padding: [0.5, 0.5], radius: 5, background: 'surfaceMuted' }, [
             ui.text(task?.title ?? pair.taskId, { variant: 'caption', truncate: true, grow: 1 }),
             ui.icon('lucide:arrow-right', { size: 'xs', color: 'muted' }),
             ui.text(pair.target.name, { variant: 'caption', color: pair.target.kind === 'bot' ? 'accent' : 'secondary' }),
           ]);
         }),
-        ...draft.plan.unassigned.map(task => ui.row({ key: `skip:${task.id}`, gap: 0.5, align: 'center', padding: [0.3, 0.4] }, [
+        ...draft.plan.unassigned.map(task => ui.row({ key: `skip:${task.id}`, gap: 0.5, align: 'center', padding: [0.5, 0.5] }, [
           ui.text(task.title, { variant: 'caption', truncate: true, grow: 1 }),
           ui.text(t('没有可用目标', 'no target'), { variant: 'caption', color: 'warning' }),
         ])),
@@ -4197,10 +4463,10 @@ async function openAutoAssignDialog(taskIds) {
       }),
       ui.row({ gap: 0.5, align: 'center' }, [
         ui.row({ grow: 1 }),
-        ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
+        ui.button({ label: t('取消', 'Cancel'), size: 'md', onClick: () => close(false) }),
         ui.button({
           label: t('只分配', 'Assign only'),
-          size: 'sm',
+          size: 'md',
           disabled: !draft.plan.pairs.length,
           onClick: () => {
             applyAssignments(store, draft.plan.pairs, draft.strategy);
@@ -4210,13 +4476,13 @@ async function openAutoAssignDialog(taskIds) {
         }),
         ui.button({
           label: t('分配并执行', 'Assign and run'),
-          size: 'sm',
+          size: 'md',
           variant: 'primary',
           icon: 'lucide:play',
           disabled: !draft.plan.pairs.length,
           onClick: () => {
             close(true);
-            void runAssignments(draft.plan.pairs, draft.strategy);
+            background('runAssignments', runAssignments(draft.plan.pairs, draft.strategy));
           },
         }),
       ]),
@@ -4247,7 +4513,7 @@ function openAssignTask(taskId) {
   const task = taskById(store, taskId);
   if (!task) return;
   if (!poolTargets(store).length) {
-    void openAutoAssignDialog([taskId]);
+    background('openAutoAssignDialog', openAutoAssignDialog([taskId]));
     return;
   }
   const target = pickPoolTarget(store, {
@@ -4285,5 +4551,6 @@ function openTapdImportDialog() {
     projectOptions,
     defaultProjectId,
     effectiveDay,
+    reportError,
   });
 }

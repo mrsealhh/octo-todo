@@ -432,7 +432,43 @@ v0.5 只是提示「今天预计 5h / 容量 4h」，但没有阻止自动执行
 - 截图需要真实图形会话：`docs/screenshots/README.md` 给出演示数据、尺寸和清单；仓库里不伪造截图。
 - CI 覆盖语法、104 个测试与打包；市场文案与风险表在 `docs/marketplace.md`。
 
-## 19. 后续路线
+## 19. 排版与间距（v1.0.1）
+
+UI 复核时定下的规则，改界面前先对照这里（单位：`gap` / `padding` 的 1 = 4px，`width` / `height` 是像素）：
+
+- **头部三段式**：标题块（`grow: 1`，标题 + 摘要两行）· 工具簇（周视图/多选/随机分配，包在 `surfaceMuted` 的 8px 圆角里）·
+  日期导航对（前一天/后一天）+ 主按钮。不要把所有图标平铺成一行，也不要重复渲染同一个工具。
+- **等高**：同一行里的文字一律同级 variant（周条 7 格都用 `body`，今天只改颜色/描边），需要占位的图标用空盒子补位，
+  不要用 `heading` 与 `body` 混排把某一格撑高。
+- **行节奏**：任务行 `padding: [0.75, 0.75]`、圆角 6；组内行距 0.5、组间 1；勾选框固定 24px 槽位，标题在每个状态下起始 x 一致；
+  执行带（执行中/待复核）用 26px 左缩进挂到标题下。
+- **输入与按钮**：输入框、下拉框、日期选择器旁边的主按钮用 `size: 'md'`，`sm` 只用于纯图标按钮和紧凑工具条。
+- **列宽用 grow**：表单一行多个字段一律 `grow: 1` 平分，不写 120/150/180/200/250 这类像素宽。
+- **不要 wrap + grow**：`wrap: true` 的行会被渲染成 WrapPanel，`grow` 在那里无效（右侧按钮不会靠右）。
+  需要「左边文字 + 右边图标」时用 `wrap: false`，并在窄视口隐藏多余控件。
+- **一个概念一个区块**：设置里每个主题只出现一次（模式、并发、策略、容量、提醒），保存时统一归一化后写一次。
+- **日/周同宽**：周视图复用日视图的 880 容器、`[2.5, 3]` 内边距与 2 的段间距，切换视图时页面不跳。
+- **弹窗要宽**：宿主只给插件 `sm / md / lg` 三档面板宽度，表单类弹窗一律 `size: 'lg'`（设置、编辑、项目、执行池、
+  派发、分配、报告、导入导出、模板、筛选、TAPD）；只有「移到日期」这种单字段小窗用 `sm`。弹窗内的字段用 `grow` 平分，
+  不要用像素宽把内容挤在左边；根节点必须是 `width: 'fill'`。
+- **一行最多两个字段**：`lg` 面板约 700px，四个下拉/数字框排一行会超过宿主控件的最小宽度，横向溢出后被滚动容器裁掉
+  （左侧「项目」标签被切一半就是这么来的）。编辑、设置、执行池的字段一律 1～2 个一行，其余改为上下堆叠。
+
+## 20. 常驻提醒与容错（v1.0.2）
+
+- **常驻提醒条**：`noticeStrip()` 在统计行下面、快速输入上面，按 `dailyDigest()` 列出待复核 / 逾期 / 阻塞 / 容量超支；
+  只有用户点「今天不再提示」才消失，写入 `settings.noticeDismissed`（按天，跨重启有效，次日自动回来）。
+  不要用 toast 承载这类「需要处理」的状态——toast 几秒就没了，这正是它做不了提醒的原因。
+- **错误只通知，不退出**：`reportError(scope, error)` 每次错误打日志 + 每个 scope 10 秒内只弹一次 error toast；
+  `safeRender` 渲染失败返回内联 alert；`showDialog` 的 render 失败返回「对话框没能打开」卡片；`safeTool` 让 MCP 工具
+  返回 `isError`；`background(scope, promise)` 兜住所有 fire-and-forget 的 rejection；定时器、状态栏、activate /
+  deactivate 全部包了 try/catch。新增的异步调用一律走 `background`，不要直接 `void fn()`。
+- **宿主的 Promise 也要兜底**：`config.set` / `panels.open` / `ui.showDialog` / `globalState.set` 这些都是会 reject 的
+  宿主调用，写 `void x()` 或裸调用都会变成 `Unhandled promise rejection`（真实案例：宿主写 `settings.json` 抛
+  `UnauthorizedAccessException`，插件日志里留下一条 unhandled rejection）。配置写统一用 `setConfig()`，其它用
+  `background(scope, promise)` 或 `.catch(error => reportError(...))`。
+
+## 20. 后续路线
 
 1. **v1.1**：执行/复核对话框、设置与项目管理继续拆出；视觉回归与市场截图。
 2. **v1.2**：多端只读快照与 Bot/IM 推送，仍不引入服务端写冲突。

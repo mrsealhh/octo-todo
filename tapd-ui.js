@@ -168,6 +168,7 @@ export async function openTapdImportDialog(deps) {
   const {
     ui, t, store, uiState, config, secrets, fs, proc, ctx, permissions, keys,
     taskByExternal, addTask, updateTask, commit, projectOptions, defaultProjectId, effectiveDay,
+    reportError = () => {},
   } = deps;
   const credentials = await readTapdCredentials(deps);
   const draft = {
@@ -240,14 +241,36 @@ export async function openTapdImportDialog(deps) {
     await load();
   };
 
-  void ui.showDialog({
+  const openDialog = options => ui.showDialog({
+    ...options,
+    render: args => {
+      try {
+        return options.render(args);
+      } catch (error) {
+        reportError('TAPD import', error);
+        return ui.column({ gap: 0.9, padding: 1 }, [
+          ui.alert({
+            kind: 'danger',
+            title: t('这个对话框没能打开', 'This dialog failed to render'),
+            description: String(error?.message ?? error),
+          }),
+          ui.row({ gap: 0.5, align: 'center' }, [
+            ui.row({ grow: 1 }),
+            ui.button({ label: t('关闭', 'Close'), size: 'md', onClick: () => args?.close?.(false) }),
+          ]),
+        ]);
+      }
+    },
+  });
+
+  void openDialog({
     title: t('从 TAPD 导入需求', 'Import TAPD stories'),
-    size: 'md',
+    size: 'lg',
     render: ({ close, invalidate }) => {
       redraw = invalidate;
       if (!draft.editing && !draft.loaded && !draft.attempted && draft.cookie && draft.workspaceId) {
         draft.attempted = true;
-        setTimeout(() => { void load(); }, 30);
+        setTimeout(() => { load().catch(error => reportError('TAPD load', error)); }, 30);
       }
       const visibleStories = draft.onlyChanged
         ? draft.stories.filter(story => {
@@ -263,7 +286,7 @@ export async function openTapdImportDialog(deps) {
           key: `tapd:${story.id}`,
           gap: 0.5,
           align: 'center',
-          padding: [0.35, 0.4],
+          padding: [0.5, 0.5],
           radius: 6,
           background: selected ? 'surfaceMuted' : undefined,
         }, [
@@ -320,13 +343,13 @@ export async function openTapdImportDialog(deps) {
           draft.error ? ui.alert({ kind: 'danger', title: draft.error }) : null,
           ui.row({ gap: 0.5, align: 'center' }, [
             ui.row({ grow: 1 }),
-            ui.button({ label: t('取消', 'Cancel'), size: 'sm', onClick: () => close(false) }),
+            ui.button({ label: t('取消', 'Cancel'), size: 'md', onClick: () => close(false) }),
             ui.button({
               label: t('保存并拉取', 'Save and fetch'),
-              size: 'sm',
+              size: 'md',
               variant: 'primary',
               icon: 'lucide:download',
-              onClick: () => void saveCredentials(),
+              onClick: () => saveCredentials().catch(error => reportError('TAPD save', error)),
             }),
           ]),
         ])
@@ -340,15 +363,15 @@ export async function openTapdImportDialog(deps) {
               { variant: 'caption', color: 'muted', grow: 1 },
             ),
             ui.iconButton({ icon: 'lucide:settings-2', size: 'sm', tooltip: t('修改 Cookie / 项目', 'Edit cookie / workspace'), onClick: () => { draft.editing = true; invalidate(); } }),
-            ui.button({ label: t('重新拉取', 'Reload'), size: 'sm', variant: 'ghost', icon: 'lucide:refresh-cw', loading: draft.loading, onClick: () => void load() }),
+            ui.button({ label: t('重新拉取', 'Reload'), size: 'sm', variant: 'ghost', icon: 'lucide:refresh-cw', loading: draft.loading, onClick: () => load().catch(error => reportError('TAPD load', error)) }),
           ]),
           draft.error ? ui.alert({ kind: 'warning', title: draft.error }) : null,
-          ui.row({ gap: 0.75, align: 'end', wrap: true }, [
+          ui.row({ gap: 0.75, align: 'end', wrap: false }, [
             ui.select({
               label: t('导入到待办项目', 'Todo project'),
               options: projectOptions(),
               value: draft.projectId,
-              width: 190,
+              grow: 1,
               onChange: value => { draft.projectId = value; },
             }),
             ui.switch({
@@ -356,24 +379,23 @@ export async function openTapdImportDialog(deps) {
               value: draft.onlyChanged,
               onChange: value => { draft.onlyChanged = value === true; invalidate(); },
             }),
-            ui.row({ grow: 1 }),
             ui.button({
               label: t('全选', 'Select all'),
-              size: 'sm',
+              size: 'md',
               variant: 'ghost',
               disabled: !visibleStories.length,
               onClick: () => { draft.selected = visibleStories.map(story => story.id); invalidate(); },
             }),
           ]),
-          ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.2 }, storyRows.length
+          ui.scroll({ direction: 'vertical', grow: 1 }, ui.column({ gap: 0.35 }, storyRows.length
             ? storyRows
             : [ui.text(draft.loading ? t('拉取中…', 'Fetching…') : t('点「重新拉取」获取分配给你的需求。', 'Reload to fetch stories assigned to you.'), { variant: 'caption', color: 'muted' })])),
           ui.row({ gap: 0.5, align: 'center' }, [
             ui.text(t(`已选 ${draft.selected.length} 项`, `${draft.selected.length} selected`), { variant: 'caption', color: 'muted', grow: 1 }),
-            ui.button({ label: t('关闭', 'Close'), size: 'sm', onClick: () => close(false) }),
+            ui.button({ label: t('关闭', 'Close'), size: 'md', onClick: () => close(false) }),
             ui.button({
               label: t('导入到待办', 'Import'),
-              size: 'sm',
+              size: 'md',
               variant: 'primary',
               icon: 'lucide:download',
               disabled: draft.selected.length === 0,

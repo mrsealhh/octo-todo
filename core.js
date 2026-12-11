@@ -256,6 +256,7 @@ export function createStore() {
       rollover: 'ask', // ask | auto | off
       lastOpenedDay: '',
       dismissedRollover: '',
+      noticeDismissed: '',
       pool: [],
       assignCursor: 0,
       autopilot: { mode: 'off', limit: 2, strategy: 'random', maxPerAgent: 2, maxPerProject: 2 },
@@ -323,6 +324,7 @@ export function normalizeStore(raw) {
     rollover: ['ask', 'auto', 'off'].includes(settings.rollover) ? settings.rollover : 'ask',
     lastOpenedDay: isValidDay(settings.lastOpenedDay) ? settings.lastOpenedDay : '',
     dismissedRollover: isValidDay(settings.dismissedRollover) ? settings.dismissedRollover : '',
+    noticeDismissed: isValidDay(settings.noticeDismissed) ? settings.noticeDismissed : '',
     pool: normalizePool(settings.pool),
     assignCursor: Math.max(0, toNumber(settings.assignCursor, 0)),
     autopilot: {

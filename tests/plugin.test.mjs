@@ -411,7 +411,9 @@ test('the data dialog imports CSV rows and exports the current day', async () =>
   const ctx = host.createContext();
   await plugin.activate(ctx);
 
-  const csv = '\ufeff标题,项目,计划日期,截止日期,优先级,状态,备注\n导入一条,杂活,2026-12-09,,重要,待办,来自 CSV\n';
+  const nowDate = new Date();
+  const today = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`;
+  const csv = `\ufeff标题,项目,计划日期,截止日期,优先级,状态,备注\n导入一条,杂活,${today},,重要,待办,来自 CSV\n`;
   host.seedFile('/tmp/import.csv', csv);
   host.fixtures.pickFile = '/tmp/import.csv';
   host.fixtures.pickSave = '/tmp/export.csv';
@@ -500,7 +502,8 @@ test('the pool seeds from projects and autopilot assigns + launches', async () =
   const ids = host.calls.launches.map(call => call.agentId);
   assert.ok(ids.every(id => id === 'opencode'));
   const projects = host.calls.launches.map(call => call.options.workingDirectory);
-  assert.deepEqual([...new Set(projects)].sort(), ['/tmp/backend', '/tmp/frontend']);
+  assert.deepEqual(projects.filter(Boolean), ['/tmp/backend'], 'only the local project gets a working directory');
+  assert.equal(projects.filter(value => value === undefined).length, 1, 'the cloud project keeps the host directory');
   const tasks = texts(renderView(plugin, 'mrsealhh.todo.board'));
   assert.ok(tasks.filter(text => text === '执行中').length >= 1);
   assert.ok([first, second].length === 2);
@@ -1073,4 +1076,176 @@ test('TAPD asks for its optional permissions only when importing', async () => {
   assert.ok(host.calls.permissionRequests.includes('secrets'));
   assert.ok(host.calls.permissionRequests.includes('process.run'));
   assert.ok(texts(host.calls.dialogTree).some(text => String(text).includes('权限后的需求')));
+});
+
+test('a corrupt store does not stop activation or rendering', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  ctx.__global.set('todo.data.v1', {
+    version: 1,
+    tasks: 'not-an-array',
+    projects: null,
+    settings: { pool: 5, reminders: null, autopilot: 'auto', capacityMinutes: 'x' },
+  });
+  await plugin.activate(ctx);
+
+  const tree = renderView(plugin, 'mrsealhh.todo.board');
+  assert.ok(texts(tree).includes('今天'), 'the board still renders');
+  const listed = await tool('list').execute({});
+  assert.ok(listed.content?.[0]?.text, 'tools still answer');
+});
+
+test('a render that throws shows an alert instead of taking the plugin down', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+
+  const original = host.ui.text;
+  let armed = true;
+  host.ui.text = (value, props) => {
+    if (armed) { armed = false; throw new Error('render boom'); }
+    return original(value, props);
+  };
+  try {
+    const tree = renderView(plugin, 'mrsealhh.todo.board');
+    assert.ok(JSON.stringify(tree).includes('界面渲染失败'), 'the fallback alert is rendered');
+    assert.ok(host.calls.toasts.some(entry => entry.kind === 'error'), 'the failure is reported once');
+  } finally {
+    host.ui.text = original;
+  }
+  assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('今天'), 'the next render recovers');
+});
+
+test('malformed session events are contained', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+
+  assert.doesNotThrow(() => host.emitTurnFinished(null));
+  assert.doesNotThrow(() => host.emitTurnFinished({ itemId: {}, stopReason: 42 }));
+  assert.doesNotThrow(() => host.emitSessionEnded(undefined));
+  assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('今天'), 'the board is still alive');
+});
+
+test('dragging a task in the week view moves it to that day', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  const added = payload(await tool('add').execute({ title: '周视图拖拽' }));
+  const id = added.task.id;
+
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  await findNode(tree, node => node.t === 'IconButton' && String(node.p?.tooltip) === '周视图').p.onClick();
+
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  const columns = [];
+  (function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (String(node.p?.key ?? '').startsWith('week:') && typeof node.p?.onDrop === 'function') columns.push(node);
+    for (const child of node.c ?? []) walk(child);
+  })(tree);
+  assert.ok(columns.length >= 7, 'seven droppable columns');
+  const target = columns.at(-1);
+  assert.doesNotThrow(() => target.p.onDrop(id));
+
+  const moved = payload(await tool('list').execute({ day: target.p.key.slice(5), includeDone: true }));
+  assert.ok((moved.tasks ?? []).some(task => task.id === id), 'the task moved to the dropped day');
+});
+
+test('the notice strip keeps overdue work pinned until hidden for the day', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  payload(await tool('add').execute({ title: '逾期任务', due: '2020-01-01' }));
+
+  let tree = renderView(plugin, 'mrsealhh.todo.board');
+  assert.ok(findNode(tree, node => node.p?.key === 'notice'), 'the strip is pinned on the board');
+  assert.ok(findNode(tree, node => node.p?.key === 'notice:overdue'), 'the overdue chip is listed');
+
+  await findButton(tree, label => label === '今天不再提示').p.onClick();
+  tree = renderView(plugin, 'mrsealhh.todo.board');
+  assert.equal(findNode(tree, node => node.p?.key === 'notice'), null, 'hidden after dismissing');
+
+  // a reload on the same day keeps it hidden: the dismissal is stored, not just in memory
+  await new Promise(resolve => setTimeout(resolve, 450));
+  const saved = ctx.__global.get('todo.data.v1');
+  const ctx2 = host.createContext();
+  ctx2.__global.set('todo.data.v1', saved);
+  await plugin.activate(ctx2);
+  assert.equal(findNode(renderView(plugin, 'mrsealhh.todo.board'), node => node.p?.key === 'notice'), null);
+
+  // and it comes back the next day
+  const stale = JSON.parse(JSON.stringify(saved));
+  stale.settings.noticeDismissed = '2020-01-01';
+  ctx2.__global.set('todo.data.v1', stale);
+  await plugin.activate(ctx2);
+  assert.ok(findNode(renderView(plugin, 'mrsealhh.todo.board'), node => node.p?.key === 'notice'), 'a new day shows it again');
+});
+
+test('a failing config write notifies instead of becoming an unhandled rejection', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+
+  const original = host.config.set;
+  host.config.set = async () => { throw new Error('settings.json is locked'); };
+  try {
+    const settings = findNode(renderView(plugin, 'mrsealhh.todo.board'), node => node.t === 'IconButton' && String(node.p?.tooltip) === '设置');
+    await settings.p.onClick();
+    const save = findButton(host.calls.dialogTree, label => label === '保存');
+    assert.ok(save, 'the settings dialog offers Save');
+    save.p.onClick();
+    // rejected host promises settle here; an unhandled rejection would fail this file
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.ok(host.calls.toasts.some(entry => entry.kind === 'error'), 'the failure is surfaced to the user');
+  } finally {
+    host.config.set = original;
+  }
+  assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('今天'), 'the board keeps working');
+});
+
+test('a dialog host that refuses to open notifies instead of rejecting', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+
+  const original = host.ui.showDialog;
+  host.ui.showDialog = async () => { throw new Error('dialog host refused'); };
+  try {
+    const settings = findNode(renderView(plugin, 'mrsealhh.todo.board'), node => node.t === 'IconButton' && String(node.p?.tooltip) === '设置');
+    await settings.p.onClick();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(host.calls.toasts.some(entry => entry.kind === 'error'), 'the failure is surfaced to the user');
+  } finally {
+    host.ui.showDialog = original;
+  }
+  assert.ok(texts(renderView(plugin, 'mrsealhh.todo.board')).includes('今天'), 'the board keeps working');
+});
+
+test('dispatching to a cloud project leaves the working directory to the host', async () => {
+  const plugin = await loadPlugin();
+  const ctx = host.createContext();
+  await plugin.activate(ctx);
+  host.fixtures.projects = [{
+    id: 'p2',
+    name: 'workspace',
+    path: '/home/ci/workspace',
+    deviceKey: 'remote:abc',
+    locationKind: 'remote',
+    remoteHost: 'abc',
+    workspaces: ['/home/ci/workspace-wt/fix'],
+  }];
+  host.fixtures.agents = [{ id: 'opencode', name: 'OpenCode', installed: true }];
+  host.fixtures.currentProjectId = 'p2';
+  host.fixtures.launchId = 'item-2';
+
+  const added = payload(await tool('add').execute({ title: '云端任务' }));
+  const result = payload(await tool('dispatch').execute({ id: added.task.id, project: 'workspace' }));
+  assert.equal(result.results[0].ok, true);
+  assert.equal(host.calls.launches.length, 1);
+  assert.equal(
+    host.calls.launches[0].options.workingDirectory,
+    undefined,
+    'a cloud project must not receive a custom workingDirectory',
+  );
 });
